@@ -18,7 +18,7 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Install **Orphan UID Cleaner** from that source, then restart the MGU while parked for the first automatic run. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.3.1** before installing, then restart the MGU while parked for the first automatic run. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
@@ -32,11 +32,31 @@ We verified the native tool package offline. Installing this specific tool and r
 
 ## Logs and recovery records
 
+The automatic worker saves timestamps, boot IDs, reclaimed UIDs, skip reasons, and recovery errors in these files on the MGU:
+
+- Current log: `/var/opt/orphan-uid-cleaner/recovery/cleanup.jsonl`
+- Previous log, if rotated: `/var/opt/orphan-uid-cleaner/recovery/cleanup.jsonl.previous`
+
+The worker rotates at 256 KiB and keeps one rotated copy. At startup it removes log files that have gone unmodified for 30 days. Backups and transaction records are outside this retention policy.
+
+### Collect logs for a test report
+
+From a computer with authorized SSH access to your MGU, replace `MGU_HOST` with its address. Run the second copy command if the previous log exists.
+
+```sh
+scp root@MGU_HOST:/var/opt/orphan-uid-cleaner/recovery/cleanup.jsonl .
+scp root@MGU_HOST:/var/opt/orphan-uid-cleaner/recovery/cleanup.jsonl.previous .
+ssh root@MGU_HOST 'journalctl -b --no-pager -u orphan-uid-cleaner.service -u orphan-uid-cleaner-boot.service' > orphan-uid-cleaner-journal.txt
+```
+
+Share the relevant log lines, tool and firmware versions, and free and held UID counts before and after the reboot. Redact vehicle identifiers and private paths before posting. Keep recovery archives and app data local. [Report results on issue #387](https://github.com/robertnisipeanu/mgu-store/issues/387)
+
+
 - `orphan-uid-cleaner.service` logs changes to the audit results, including the newest orphan selected for retention and the older UIDs proposed for review.
 - `orphan-uid-cleaner-boot.service` logs the UIDs successfully reclaimed in a completed run, reasons individual UIDs were skipped, and errors that stop a run.
 - A backup's `manifest.json` records the app name, UID, original quota, file inventory and archive SHA-256. A `released` marker records successful release. These files live under `/var/opt/orphan-uid-cleaner/recovery`.
 
-After a failed run, collect both services' journal entries for the affected boot and the matching backup manifest. If cleanup stopped after staging a home, preserve the staged home and archive. The next boot worker revalidates the recorded transaction and automatically resumes when its checks pass. It stops if it finds an unexpected file or live UID claim. Journal retention across MGU reboots still needs on-car verification. The backup manifests provide an on-disk record.
+After a failed run, retain the matching backup manifest for local investigation. Capture the affected boot’s journal before restarting again if possible. If cleanup stopped after staging a home, preserve the staged home and archive. The next boot worker revalidates the recorded transaction and automatically resumes when its checks pass. It stops if it finds an unexpected file or live UID claim. Journal retention across MGU reboots still needs on-car verification. The backup manifests provide an on-disk record.
 
 ## Verification
 
@@ -46,7 +66,7 @@ After a failed run, collect both services' journal entries for the affected boot
 | Cross-home ownership | Ten trigger-service files were located and verified in the other orphan homes' backups before their owning UIDs were released. The pilot defers candidates with ownership outside the public home. |
 | Offline policy tests | `node test.js` covers the five-home threshold, newest retention, oldest-first order, continuing a selected batch below the trigger threshold and candidate exclusions. |
 | Store packaging | Packed with the MGU Store tool builder and inspected the package manifest and payload. |
-| Packaged worker in Docker | Tested the published 0.2.0 archive with real Linux files, file ownership, renames and libarchive archives. Controller state and quota responses were simulated. |
+| Packaged worker in Docker | Tested the packaged 0.2.0 and 0.3.1 builds with real Linux files, file ownership, renames and libarchive archives. Controller state and quota responses were simulated. |
 
 ### Docker integration results
 
@@ -56,13 +76,13 @@ After a failed run, collect both services' journal entries for the affected boot
 | Quota reports ownership outside the candidate home | Skipped that UID and processed the other eligible homes. |
 | OAP controller already active | Skipped cleanup. |
 | Archive read-back hash differs | Kept the original home and issued no quota writes. |
-| Injected quota failure after staging | Preserved the staged home and its recovery archive. The next run detected the interrupted cleanup and stopped. |
+| Injected quota failure after staging | Preserved the recovery archive and automatically resumed on the next run when the UID and files still matched. |
 
 ### Automatic recovery in 0.3.1
 
-The worker checks for space for the backup plus a 64 MiB reserve before writing the archive. It writes boot IDs, skip reasons, releases, recovery outcomes and stop reasons to `cleanup.jsonl` in the recovery directory, Rotates at 256 KiB and keeps one rotated copy. At startup, log files unmodified for 30 days are removed. This policy applies only to logs and preserves recovery records and backups. No action is needed after Store installation.
+Before backup, the worker checks for sufficient disk space for the archive plus a 64 MiB reserve. On the next full boot, it resumes interrupted cleanup when the backup, remaining files, registry and quota agree.
 
-The packaged Docker fixture passed normal cleanup, external ownership, active controller, corrupt archive read-back, restart after staging, restart after partial removal, refusal after UID reassignment, and low-space refusal. It uses real files and libarchive with simulated controller and quota responses.
+All nine packaged Docker scenarios passed, including automatic resume after staging or partial removal, refusal after UID reassignment, low-space refusal, and log rotation and expiration. The tests used real files and libarchive with simulated controller and quota responses.
 
 ### Live verification
 
