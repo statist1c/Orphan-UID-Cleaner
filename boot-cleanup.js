@@ -131,6 +131,16 @@ function prune(app) {
 const transactionFile = path.join(storage, 'transaction.json');
 const logFile = path.join(storage, 'cleanup.jsonl');
 
+function expireLogs() {
+    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    [logFile, logFile + '.previous'].forEach(file => {
+        if (fs.existsSync(file) && fs.statSync(file).mtime.getTime() < cutoff) {
+            fs.unlinkSync(file);
+            sync(storage);
+        }
+    });
+}
+
 function log(event, details) {
     if (fs.existsSync(logFile) && fs.statSync(logFile).size >= 256 * 1024) {
         fs.renameSync(logFile, logFile + '.previous');
@@ -337,6 +347,7 @@ function execute(plans, getPlans) {
 function run(plans, getPlans) {
     process.umask(0o077);
     if (!fs.existsSync(storage)) fs.mkdirSync(storage, 0o700);
+    expireLogs();
     log('started', { groups: plans.map(plan => plan.name) });
     try {
         const results = execute(plans, getPlans);

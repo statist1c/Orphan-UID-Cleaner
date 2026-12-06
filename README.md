@@ -58,9 +58,9 @@ After a failed run, collect both services' journal entries for the affected boot
 | Archive read-back hash differs | Kept the original home and issued no quota writes. |
 | Injected quota failure after staging | Preserved the staged home and its recovery archive. The next run detected the interrupted cleanup and stopped. |
 
-### Automatic recovery in 0.3.0
+### Automatic recovery in 0.3.1
 
-The worker checks for space for the backup plus a 64 MiB reserve before writing the archive. It writes boot IDs, skip reasons, releases, recovery outcomes and stop reasons to `cleanup.jsonl` in the recovery directory, with one rotated log. No action is needed after Store installation.
+The worker checks for space for the backup plus a 64 MiB reserve before writing the archive. It writes boot IDs, skip reasons, releases, recovery outcomes and stop reasons to `cleanup.jsonl` in the recovery directory, Rotates at 256 KiB and keeps one rotated copy. At startup, log files unmodified for 30 days are removed. This policy applies only to logs and preserves recovery records and backups. No action is needed after Store installation.
 
 The packaged Docker fixture passed normal cleanup, external ownership, active controller, corrupt archive read-back, restart after staging, restart after partial removal, refusal after UID reassignment, and low-space refusal. It uses real files and libarchive with simulated controller and quota responses.
 
