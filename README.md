@@ -30,6 +30,22 @@ A batch is queued at five copies and can continue on a later startup if it reach
 | Cross-home ownership | Ten trigger-service files were located and verified in the other orphan homes' backups before their owning UIDs were released. The pilot defers candidates with ownership outside the public home. |
 | Offline policy tests | `node test.js` covers the five-home threshold, newest retention, oldest-first order, continuing a selected batch below the trigger threshold and candidate exclusions. |
 | Store packaging | Packed with the MGU Store tool builder and inspected the package manifest and payload. |
+| Packaged worker in Docker | Tested the published 0.2.0 archive with real Linux files, file ownership, renames and libarchive archives. Controller state and quota responses were simulated. |
+
+### Docker integration results
+
+| Scenario | Observed result |
+| --- | --- |
+| Five orphan homes for one app | Freed the four oldest in order. The registered home and newest orphan stayed in place. Only the newest completed backup was retained. |
+| Quota reports ownership outside the candidate home | Skipped that UID and processed the other eligible homes. |
+| OAP controller already active | Skipped cleanup. |
+| Archive read-back hash differs | Kept the original home and issued no quota writes. |
+| Injected quota failure after staging | Preserved the staged home and its recovery archive. The next run detected the interrupted cleanup and stopped. |
+
+### Live verification
+
+| Check | Status |
+| --- | --- |
 | Automatic boot worker | Enabled in the owner test package. The first live test checks that the controller waits, that allocation sees the UID as free, and that an aborted run leaves the recovery archive and stops further cleanup. |
 
 Manual results and reports from another affected iDrive 7 owner are in [MGU Store issue #387](https://github.com/robertnisipeanu/mgu-store/issues/387). Recovery frees existing UID slots. Investigation of why BMW's installer leaves orphaned homes is ongoing.
