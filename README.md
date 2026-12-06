@@ -22,6 +22,14 @@ In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cl
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
+## When the MGU has zero free app UIDs
+
+Orphan UID Cleaner is packaged as a native MGU Store **Tool**. It installs service files without requesting a BMW app UID, so it should still install when the app UID pool is exhausted. An owner reported that Store tools still installed while apps failed at zero free UIDs. [MGU Store issue #387](https://github.com/robertnisipeanu/mgu-store/issues/387)
+
+Install the tool from its Store source and restart the MGU while parked. On controller startup, the cleaner can recover app-install capacity when it finds groups of at least five orphaned homes for the same BMW app and the older homes pass its backup and ownership checks. It keeps the newest orphan in each group.
+
+We verified the native tool package offline. Installing this specific tool and reclaiming UIDs on a car starting at exactly zero free UIDs still needs an on-car test.
+
 ## Logs and recovery records
 
 - `orphan-uid-cleaner.service` logs changes to the audit results, including the newest orphan selected for retention and the older UIDs proposed for review.
