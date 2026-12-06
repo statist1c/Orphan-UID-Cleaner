@@ -1,0 +1,111 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const child = require('child_process');
+const root = '/var/opt/public/oap';
+const manager = path.join(root, 'oap_12201');
+const interval = 15 * 60 * 1000;
+
+function readJson(file) {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function inventory() {
+    const registryDir = path.join(manager, 'data/apps');
+    const registry = new Map();
+    const references = new Set();
+    fs.readdirSync(registryDir).filter(file => file.endsWith('.json')).forEach(file => {
+        const uid = Number(readJson(path.join(registryDir, file)).userId);
+        if (!Number.isSafeInteger(uid) || uid <= 0) throw new Error('Invalid registry UID');
+        registry.set(file.slice(0, -5), uid);
+        references.add(uid);
+    });
+    const quota = child.execFileSync('/usr/sbin/repquota', ['/var/opt'], { encoding: 'utf8', timeout: 15000 });
+    if (!/Block limits/.test(quota)) throw new Error('Unknown quota report format');
+    const held = new Set();
+    quota.split('\n').forEach(line => {
+        const match = /^\s*#(\d+)\s/.exec(line);
+        if (match) held.add(Number(match[1]));
+    });
+    const range = readJson('/usr/lib/oap-mainapp/config/base.json').usableUidsAndGids;
+    const min = Number(range.min), max = Number(range.max);
+    if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max) ||
+        min < 1 || max > 65535 || min > max) throw new Error('Invalid app UID range');
+    const rows = [];
+    for (let uid = min; uid <= max; uid++) {
+        const home = path.join(root, 'oap_' + uid);
+        try {
+            const stat = fs.lstatSync(home);
+            if (!stat.isDirectory() || fs.realpathSync(home) !== home) continue;
+            const source = path.join(home, 'source');
+            const file = path.join(source, 'package.json');
+            if (fs.realpathSync(file) !== file || !fs.lstatSync(file).isFile()) continue;
+            const pkg = readJson(file);
+            rows.push({ uid, name: pkg.name, version: pkg.version, native: pkg.mguLocalOnly !== true,
+                mtime: stat.mtime.getTime(), registered: references.has(uid), held: held.has(uid) });
+        } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+        }
+    }
+    return { registry, rows };
+}
+
+function cleanupPlans(snapshot, minimum) {
+    minimum = minimum || 5;
+    const homes = new Map(snapshot.rows.map(row => [row.uid, row]));
+    const groups = new Map();
+    snapshot.rows.forEach(row => {
+        if (!row.native || row.registered || !row.held || !Number.isFinite(row.mtime)) return;
+        const activeUid = snapshot.registry.get(row.name);
+        const active = homes.get(activeUid);
+        if (!active || !active.native || !active.registered || active.name !== row.name) return;
+        if (!groups.has(row.name)) groups.set(row.name, []);
+        groups.get(row.name).push(row);
+    });
+    return Array.from(groups.entries()).filter(entry => entry[1].length >= minimum).map(entry => {
+        const name = entry[0];
+        const rows = entry[1].sort((a, b) => b.mtime - a.mtime || b.uid - a.uid);
+        return { name, activeUid: snapshot.registry.get(name), keep: rows[0], review: rows.slice(1).reverse() };
+    });
+}
+
+function scan() {
+    try {
+        const plans = cleanupPlans(inventory());
+        return { state: plans.length ? 'cleanup-required' : 'below-threshold', plans };
+    } catch (error) {
+        return { state: 'inventory-unavailable', error: error.message };
+    }
+}
+
+if (require.main === module) {
+    if (process.argv[2] === '--boot-cleanup') {
+        const getPlans = minimum => cleanupPlans(inventory(), minimum);
+        try {
+            if (!process.env.INVOCATION_ID || process.getuid() !== 0 ||
+                !fs.existsSync('/var/opt/orphan-uid-cleaner/enable-pilot')) {
+                throw new Error('Boot cleanup pilot is disabled');
+            }
+            console.log(JSON.stringify(require('./boot-cleanup').run(getPlans(), () => getPlans(2))));
+        } catch (error) {
+            console.error('Cleanup stopped:', error.message);
+            process.exitCode = 1;
+        }
+    } else if (process.argv[2] === '--once') {
+        const result = scan();
+        console.log(JSON.stringify(result));
+        if (result.state === 'inventory-unavailable') process.exitCode = 1;
+    } else {
+        let previous;
+        const tick = () => {
+            const current = JSON.stringify(scan());
+            if (current !== previous) console.log(current);
+            previous = current;
+        };
+        tick();
+        setInterval(tick, interval);
+    }
+}
+
+module.exports = { cleanupPlans };

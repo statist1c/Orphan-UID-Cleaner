@@ -1,0 +1,10 @@
+[Unit]
+Description=Orphan UID Cleaner guarded boot pilot
+RequiresMountsFor=/var/opt
+Before=oapcontroller.service
+ConditionPathExists=/var/opt/orphan-uid-cleaner/enable-pilot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/node /var/opt/orphan-uid-cleaner/current/cleaner.js --boot-cleanup
+TimeoutStartSec=90

@@ -1,0 +1,46 @@
+{
+  "id": "orphan-uid-cleaner",
+  "kind": "tool",
+  "version": "0.1.0",
+  "title": "Orphan UID Cleaner",
+  "description": "Background audit and guarded boot recovery pilot for orphaned BMW iDrive 7 app UIDs.",
+  "optional": true,
+  "files": [
+    {
+      "path": "cleaner.js",
+      "from": "cleaner.js",
+      "mode": "0644"
+    },
+    {
+      "path": "boot-cleanup.js",
+      "mode": "0644"
+    }
+  ],
+  "units": [
+    {
+      "name": "orphan-uid-cleaner.service",
+      "from": "orphan-uid-cleaner.service"
+    },
+    {
+      "name": "orphan-uid-cleaner-boot.service"
+    }
+  ],
+  "enable": [
+    {
+      "unit": "orphan-uid-cleaner.service",
+      "target": "multi-user.target"
+    }
+  ],
+  "restart": [
+    "orphan-uid-cleaner.service"
+  ],
+  "mguHmi": [
+    "ID7"
+  ],
+  "dropins": [
+    {
+      "unit": "oapcontroller.service",
+      "name": "orphan-uid-cleaner.conf"
+    }
+  ]
+}
