@@ -91,6 +91,43 @@ function snapshot(home, uid, owner) {
     return rows;
 }
 
+function retainNewest(backups) {
+    return backups.slice().sort((a, b) => b.mtime - a.mtime || b.uid - a.uid ||
+        b.directory.localeCompare(a.directory))[0];
+}
+
+function prune(app) {
+    const backups = [];
+    fs.readdirSync(storage).filter(name => /^\d+-[A-Za-z0-9]+$/.test(name)).forEach(name => {
+        const directory = path.join(storage, name);
+        if (!fs.lstatSync(directory).isDirectory()) return;
+        try {
+            const manifest = JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8'));
+            const complete = fs.readFileSync(path.join(directory, 'released'), 'utf8');
+            if (manifest.name === app && complete === manifest.archiveSha256 &&
+                /^[a-f0-9]{64}$/.test(complete) && Number.isFinite(manifest.mtime)) {
+                backups.push({ directory, uid: manifest.uid, mtime: manifest.mtime, sha256: complete });
+            }
+        } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+        }
+    });
+    if (backups.length < 2) return;
+    const keep = retainNewest(backups);
+    if (digest(fs.readFileSync(path.join(keep.directory, 'home.tgz'))) !== keep.sha256) {
+        throw new Error('Retained backup failed checksum verification');
+    }
+    backups.filter(backup => backup !== keep).forEach(backup => {
+        const files = fs.readdirSync(backup.directory).sort();
+        if (files.join(',') !== 'home.tgz,manifest.json,released') return;
+        fs.unlinkSync(path.join(backup.directory, 'released'));
+        fs.unlinkSync(path.join(backup.directory, 'home.tgz'));
+        fs.unlinkSync(path.join(backup.directory, 'manifest.json'));
+        fs.rmdirSync(backup.directory);
+    });
+    sync(storage);
+}
+
 function reclaim(candidate, refreshPlan) {
     const uid = candidate.uid;
     const home = path.join(root, 'oap_' + uid);
@@ -115,7 +152,7 @@ function reclaim(candidate, refreshPlan) {
         }
     }
     fs.writeFileSync(path.join(backup, 'manifest.json'), JSON.stringify({
-        uid, name: candidate.name, quota: held, archiveSha256: digest(fs.readFileSync(archive)), rows
+        uid, name: candidate.name, mtime: candidate.mtime, quota: held, archiveSha256: digest(fs.readFileSync(archive)), rows
     }), { mode: 0o600 });
     sync(archive);
     sync(path.join(backup, 'manifest.json'));
@@ -141,7 +178,12 @@ function reclaim(candidate, refreshPlan) {
     });
     sync(root);
     if (quota(uid)) throw new Error('UID still held after cleanup');
-    return { uid, backup };
+    const marker = path.join(backup, 'released');
+    fs.writeFileSync(marker, digest(fs.readFileSync(archive)), { mode: 0o600, flag: 'wx' });
+    sync(marker);
+    sync(backup);
+    prune(candidate.name);
+    return { uid, app: candidate.name };
 }
 
 function run(plans, getPlans) {
@@ -152,9 +194,22 @@ function run(plans, getPlans) {
     if (fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) {
         throw new Error('Interrupted cleanup requires inspection');
     }
+    const pendingFile = path.join(storage, 'pending.json');
+    let pending = [];
+    if (fs.existsSync(pendingFile)) pending = JSON.parse(fs.readFileSync(pendingFile, 'utf8'));
+    plans.forEach(plan => {
+        pending = pending.filter(batch => batch.name !== plan.name);
+        pending.push(plan);
+    });
+    const stagingFile = path.join(storage, 'pending.tmp');
+    if (fs.existsSync(stagingFile)) fs.unlinkSync(stagingFile);
+    fs.writeFileSync(stagingFile, JSON.stringify(pending), { flag: 'wx', mode: 0o600 });
+    sync(stagingFile);
+    fs.renameSync(stagingFile, pendingFile);
+    sync(storage);
     const results = [];
     const deadline = Date.now() + 45000;
-    for (const plan of plans) {
+    for (const plan of pending) {
       for (const candidate of plan.review) {
         if (Date.now() >= deadline || prior.length + results.length >= 100) return results;
         const stillEligible = () => getPlans().some(latest =>
@@ -167,4 +222,4 @@ function run(plans, getPlans) {
     return results;
 }
 
-module.exports = { run };
+module.exports = { run, retainNewest };

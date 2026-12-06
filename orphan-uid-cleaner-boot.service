@@ -2,7 +2,6 @@
 Description=Orphan UID Cleaner guarded boot pilot
 RequiresMountsFor=/var/opt
 Before=oapcontroller.service
-ConditionPathExists=/var/opt/orphan-uid-cleaner/enable-pilot
 
 [Service]
 Type=oneshot

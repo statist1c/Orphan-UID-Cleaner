@@ -1,5 +1,7 @@
 # Orphan UID Cleaner
 
+> **TEST TOOL — owner testing only.** I’ll test this on my own BMW iDrive 7 MGU over the coming days. Test baseline: MGU firmware `P18_23w44.2-1-3 mgu-high`, MainApp `8.3.2-pr-847.1` (recorded in issue #387), MGU Deploy `0.8.41`, and MGU Updater `0.8.69`. The latter two are the versions reported after the most recent updates.
+
 An optional MGU Store tool for BMW iDrive 7. It detects obsolete BMW app homes that still hold application UIDs and prepares recovery on the head unit. It uses JavaScript and the MGU's existing Node runtime.
 
 ## How it works
@@ -8,7 +10,7 @@ The service audits at startup and every 15 minutes. When five or more quota-held
 
 The experimental boot worker runs before the OAP controller, with a fresh inventory. It checks reservations, process and file references, mounts, registry identity and quota inode ownership. It archives the public home on the MGU, reads back every regular file and compares its hash, saves the archive checksum and original metadata, and rechecks the candidate. It stages the home by rename, clears quota limits while the staged files still hold the UID, and verifies quota release after removing the staged files. Homes with symlinks, unsupported metadata, unexplained quota ownership or profile files still charged to the UID are deferred. The worker has per-home size and entry limits, a per-start time budget and a backup count cap. A staged home left by an interrupted cleanup blocks further cleanup until reviewed.
 
-## Install preview
+## Install the owner test build
 
 The Store package contains JavaScript, systemd units and the OAP controller ordering drop-in. No native compilation is required. Build it with the MGU Store repository's packaging command from a checkout of that repository.
 
@@ -16,7 +18,9 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-The resulting tool archive can be served with a Store catalog from a local source such as USB. A GitHub Store source requires a release asset and a catalog release. The preview starts the audit service. The destructive boot pilot is gated by a separate local enable marker until startup ordering, quota behavior and recovery are verified on hardware. Once enabled on validated firmware, its scans, backups and cleanup run on the MGU without a PC. Pilot archives live under `/var/opt/orphan-uid-cleaner/recovery`.
+Place the package and matching catalog together in an MGU Store local source such as USB. Install **Orphan UID Cleaner**, then restart the MGU while parked for the first automatic run. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+
+A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
 ## Verification
 
@@ -26,6 +30,6 @@ The resulting tool archive can be served with a Store catalog from a local sourc
 | Cross-home ownership | Ten trigger-service files were located and verified in the other orphan homes' backups before their owning UIDs were released. The pilot defers candidates with ownership outside the public home. |
 | Offline policy tests | `node test.js` covers the five-home threshold, newest retention, oldest-first order, continuing a selected batch below the trigger threshold and candidate exclusions. |
 | Store packaging | Packed with the MGU Store tool builder and inspected the package manifest and payload. |
-| Automatic boot worker | Requires hardware validation of systemd ordering, tar and quota behavior, and interrupted cleanup recovery. |
+| Automatic boot worker | Enabled in the owner test package. The first live test checks that the controller waits, that allocation sees the UID as free, and that an aborted run leaves the recovery archive and stops further cleanup. |
 
 Manual results and reports from another affected iDrive 7 owner are in [MGU Store issue #387](https://github.com/robertnisipeanu/mgu-store/issues/387). Recovery frees existing UID slots. Investigation of why BMW's installer leaves orphaned homes is ongoing.

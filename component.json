@@ -1,9 +1,9 @@
 {
   "id": "orphan-uid-cleaner",
   "kind": "tool",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "title": "Orphan UID Cleaner",
-  "description": "Background audit and guarded boot recovery pilot for orphaned BMW iDrive 7 app UIDs.",
+  "description": "Test tool for automatic, backed-up recovery of orphaned BMW iDrive 7 app UIDs.",
   "optional": true,
   "files": [
     {

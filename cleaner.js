@@ -83,9 +83,8 @@ if (require.main === module) {
     if (process.argv[2] === '--boot-cleanup') {
         const getPlans = minimum => cleanupPlans(inventory(), minimum);
         try {
-            if (!process.env.INVOCATION_ID || process.getuid() !== 0 ||
-                !fs.existsSync('/var/opt/orphan-uid-cleaner/enable-pilot')) {
-                throw new Error('Boot cleanup pilot is disabled');
+            if (!process.env.INVOCATION_ID || process.getuid() !== 0) {
+                throw new Error('Cleanup must start via the boot service');
             }
             console.log(JSON.stringify(require('./boot-cleanup').run(getPlans(), () => getPlans(2))));
         } catch (error) {

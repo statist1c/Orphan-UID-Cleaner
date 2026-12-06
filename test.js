@@ -19,3 +19,12 @@ for (const flag of [{ registered: true }, { held: false }, { native: false }, { 
 }
 assert.deepStrictEqual(cleanupPlans({ registry: new Map(), rows }), []);
 console.log('Threshold, batch continuation, retention order and candidate exclusions passed');
+
+const { retainNewest } = require('./boot-cleanup');
+const backups = [
+    { uid: 12209, mtime: 2, directory: 'older-created-later' },
+    { uid: 12207, mtime: 9, directory: 'newest-home' },
+    { uid: 12206, mtime: 9, directory: 'lower-uid-tie' }
+];
+assert.strictEqual(retainNewest(backups).directory, 'newest-home');
+console.log('Backup retention selects the newest freed home');
