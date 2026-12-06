@@ -1,6 +1,6 @@
 # Orphan UID Cleaner
 
-> **TEST TOOL — owner testing only.** I’ll test this on my own BMW iDrive 7 MGU over the coming days. Test baseline: MGU firmware `P18_23w44.2-1-3 mgu-high`, MainApp `8.3.2-pr-847.1` (recorded in issue #387), MGU Deploy `0.8.41`, and MGU Updater `0.8.69`. The latter two are the versions reported after the most recent updates.
+> **TEST TOOL — owner testing only.** I’ll test this on my own BMW iDrive 7 MGU over the coming days. Test baseline: MGU firmware `P18_23w44.2-1-3 mgu-high`, MainApp `8.3.2-pr-847.1` (recorded in [issue #387](https://github.com/robertnisipeanu/mgu-store/issues/387)), MGU Deploy `0.8.41`, and MGU Updater `0.8.69`. The latter two are the versions reported after the most recent updates.
 
 An optional MGU Store tool for BMW iDrive 7. It detects obsolete BMW app homes that still hold application UIDs and prepares recovery on the head unit. It uses JavaScript and the MGU's existing Node runtime.
 
@@ -18,7 +18,7 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-Place the package and matching catalog together in an MGU Store local source such as USB. Install **Orphan UID Cleaner**, then restart the MGU while parked for the first automatic run. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Install **Orphan UID Cleaner** from that source, then restart the MGU while parked for the first automatic run. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
