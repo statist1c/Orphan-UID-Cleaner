@@ -22,6 +22,14 @@ In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cl
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
+## Logs and recovery records
+
+- `orphan-uid-cleaner.service` logs changes to the audit results, including the newest orphan selected for retention and the older UIDs proposed for review.
+- `orphan-uid-cleaner-boot.service` logs the UIDs successfully reclaimed in a completed run, reasons individual UIDs were skipped, and errors that stop a run.
+- A backup's `manifest.json` records the app name, UID, original quota, file inventory and archive SHA-256. A `released` marker records successful release. These files live under `/var/opt/orphan-uid-cleaner/recovery`.
+
+After a failed run, collect both services' journal entries for the affected boot and the matching backup manifest. If cleanup stopped after staging a home, preserve the staged home and archive. The next boot worker detects the staged home and blocks further cleanup until it is inspected. Journal retention across MGU reboots still needs on-car verification. The backup manifests provide an on-disk record.
+
 ## Verification
 
 | Check | Result |
