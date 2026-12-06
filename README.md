@@ -8,7 +8,7 @@ An optional MGU Store tool for BMW iDrive 7. It detects obsolete BMW app homes t
 
 The service audits at startup and every 15 minutes. When five or more quota-held orphan homes match a currently registered BMW app, it selects the newest orphan to keep and lists the others oldest first. Age comes from the home directory's modification time. A higher UID breaks timestamp ties.
 
-The experimental boot worker runs before the OAP controller, with a fresh inventory. It checks reservations, process and file references, mounts, registry identity and quota inode ownership. It archives the public home on the MGU, reads back every regular file and compares its hash, saves the archive checksum and original metadata, and rechecks the candidate. It stages the home by rename, clears quota limits while the staged files still hold the UID, and verifies quota release after removing the staged files. Homes with symlinks, unsupported metadata, unexplained quota ownership or profile files still charged to the UID are deferred. The worker has per-home size and entry limits, a per-start time budget and a backup count cap. A staged home left by an interrupted cleanup blocks further cleanup until reviewed.
+The experimental boot worker runs before the OAP controller, with a fresh inventory. It checks reservations, process and file references, mounts, registry identity and quota inode ownership. It archives the public home on the MGU, reads back every regular file and compares its hash, saves the archive checksum and original metadata, and rechecks the candidate. It stages the home by rename, clears quota limits while the staged files still hold the UID, and verifies quota release after removing the staged files. Homes with symlinks, unsupported metadata, unexplained quota ownership or profile files still charged to the UID are deferred. The worker has per-home size and entry limits, a per-start time budget and a backup count cap. A durable transaction lets the next boot resume an interrupted cleanup when the backup, remaining files, registry and quota still agree. Unrecognized staged homes and conflicting UID claims stop recovery.
 
 ## Install the owner test build
 
@@ -36,7 +36,7 @@ We verified the native tool package offline. Installing this specific tool and r
 - `orphan-uid-cleaner-boot.service` logs the UIDs successfully reclaimed in a completed run, reasons individual UIDs were skipped, and errors that stop a run.
 - A backup's `manifest.json` records the app name, UID, original quota, file inventory and archive SHA-256. A `released` marker records successful release. These files live under `/var/opt/orphan-uid-cleaner/recovery`.
 
-After a failed run, collect both services' journal entries for the affected boot and the matching backup manifest. If cleanup stopped after staging a home, preserve the staged home and archive. The next boot worker detects the staged home and blocks further cleanup until it is inspected. Journal retention across MGU reboots still needs on-car verification. The backup manifests provide an on-disk record.
+After a failed run, collect both services' journal entries for the affected boot and the matching backup manifest. If cleanup stopped after staging a home, preserve the staged home and archive. The next boot worker revalidates the recorded transaction and automatically resumes when its checks pass. It stops if it finds an unexpected file or live UID claim. Journal retention across MGU reboots still needs on-car verification. The backup manifests provide an on-disk record.
 
 ## Verification
 
@@ -58,10 +58,16 @@ After a failed run, collect both services' journal entries for the affected boot
 | Archive read-back hash differs | Kept the original home and issued no quota writes. |
 | Injected quota failure after staging | Preserved the staged home and its recovery archive. The next run detected the interrupted cleanup and stopped. |
 
+### Automatic recovery in 0.3.0
+
+The worker checks for space for the backup plus a 64 MiB reserve before writing the archive. It writes boot IDs, skip reasons, releases, recovery outcomes and stop reasons to `cleanup.jsonl` in the recovery directory, with one rotated log. No action is needed after Store installation.
+
+The packaged Docker fixture passed normal cleanup, external ownership, active controller, corrupt archive read-back, restart after staging, restart after partial removal, refusal after UID reassignment, and low-space refusal. It uses real files and libarchive with simulated controller and quota responses.
+
 ### Live verification
 
 | Check | Status |
 | --- | --- |
-| Automatic boot worker | Enabled in the owner test package. The first live test checks that the controller waits, that allocation sees the UID as free, and that an aborted run leaves the recovery archive and stops further cleanup. |
+| Automatic boot worker | Enabled in the owner test package. The first live test checks that the controller waits, that allocation sees the UID as free, and that recovery behaves correctly on the MGU filesystem. |
 
 Manual results and reports from another affected iDrive 7 owner are in [MGU Store issue #387](https://github.com/robertnisipeanu/mgu-store/issues/387). Recovery frees existing UID slots. Investigation of why BMW's installer leaves orphaned homes is ongoing.
