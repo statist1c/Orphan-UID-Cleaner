@@ -210,14 +210,22 @@ function run(plans, getPlans) {
     const results = [];
     const deadline = Date.now() + 45000;
     for (const plan of pending) {
-      for (const candidate of plan.review) {
-        if (Date.now() >= deadline || prior.length + results.length >= 100) return results;
-        const stillEligible = () => getPlans().some(latest =>
-            latest.name === plan.name && latest.activeUid === plan.activeUid &&
-            latest.keep.uid === plan.keep.uid && latest.review.some(row =>
-                row.uid === candidate.uid && row.mtime === candidate.mtime && row.version === candidate.version));
-        if (stillEligible()) results.push(reclaim(candidate, stillEligible));
-      }
+        for (const candidate of plan.review) {
+            if (Date.now() >= deadline || prior.length + results.length >= 100) return results;
+            const stillEligible = () => getPlans().some(latest =>
+                latest.name === plan.name && latest.activeUid === plan.activeUid &&
+                latest.keep.uid === plan.keep.uid && latest.review.some(row =>
+                    row.uid === candidate.uid && row.mtime === candidate.mtime && row.version === candidate.version));
+            if (!stillEligible()) continue;
+            try {
+                results.push(reclaim(candidate, stillEligible));
+            } catch (error) {
+                const home = path.join(root, 'oap_' + candidate.uid);
+                if (!fs.existsSync(home) ||
+                    fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) throw error;
+                console.error('Skipped UID ' + candidate.uid + ': ' + error.message);
+            }
+        }
     }
     return results;
 }
