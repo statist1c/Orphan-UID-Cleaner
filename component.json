@@ -1,7 +1,7 @@
 {
   "id": "orphan-uid-cleaner",
   "kind": "tool",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "title": "Orphan UID Cleaner",
   "description": "Test tool for automatic, backed-up recovery of orphaned BMW iDrive 7 app UIDs.",
   "optional": true,
@@ -13,6 +13,10 @@
     },
     {
       "path": "boot-cleanup.js",
+      "mode": "0644"
+    },
+    {
+      "path": "request-reboot.js",
       "mode": "0644"
     }
   ],
@@ -42,5 +46,9 @@
       "unit": "oapcontroller.service",
       "name": "orphan-uid-cleaner.conf"
     }
+  ],
+  "activate": [
+    "node",
+    "request-reboot.js"
   ]
 }
