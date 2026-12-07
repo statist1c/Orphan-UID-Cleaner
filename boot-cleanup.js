@@ -373,7 +373,13 @@ function verifyArchive(archive, backup, rows) {
     } finally { remove(verification); }
 }
 
-function reclaim(candidate, refreshPlan, activeUid) {
+function reclaim(candidate, refreshPlan, activeUid, timing) {
+    let split = process.hrtime();
+    const mark = phase => {
+        const elapsed = process.hrtime(split);
+        timing[phase] = Math.round(elapsed[0] * 1000 + elapsed[1] / 1e6);
+        split = process.hrtime();
+    };
     const uid = candidate.uid;
     const homes = cleanupRoots(uid);
     const held = quota(uid);
@@ -392,12 +398,14 @@ function reclaim(candidate, refreshPlan, activeUid) {
         throw new Error('UID quota ownership mismatch: quota=' + held[3] +
             ', archived=' + owned + ', homes=' + homes.length);
     }
+    mark('ownershipMs');
     checkSpace();
     const backup = fs.mkdtempSync(path.join(storage, uid + '-'));
     const archive = path.join(backup, 'home.tgz');
     command('tar', ['-czf', archive, '--format', 'pax', '--acls', '--xattrs', '--fflags',
         '-C', '/'].concat(homes.map(home => home.slice(1))));
     verifyArchive(archive, backup, rows);
+    mark('backupMs');
     fs.writeFileSync(path.join(backup, 'manifest.json'), JSON.stringify({
         uid, name: candidate.name, activeUid, homes, mtime: candidate.mtime, quota: held, archiveSha256: digest(fs.readFileSync(archive)), rows
     }), { mode: 0o600 });
@@ -413,11 +421,13 @@ function reclaim(candidate, refreshPlan, activeUid) {
     const transaction = { uid, directory: path.basename(backup) };
     writeRecord(transactionFile, transaction);
     log('staging', { uid, app: candidate.name });
-    return finishTransaction(transaction, false);
+    mark('recheckMs');
+    const outcome = finishTransaction(transaction, false);
+    mark('releaseMs');
+    return outcome;
 }
 
-function execute(plans, getPlans) {
-    const results = [];
+function execute(plans, getPlans, results) {
     if (fs.existsSync(transactionFile)) {
         const recovered = finishTransaction(JSON.parse(fs.readFileSync(transactionFile, 'utf8')), true);
         if (recovered) results.push(recovered);
@@ -466,8 +476,9 @@ function execute(plans, getPlans) {
                 row.uid === candidate.uid && row.mtime === candidate.mtime && row.version === candidate.version));
         if (stillEligible()) {
             attempted++;
+            const timing = {}, started = process.hrtime();
             try {
-                results.push(reclaim(candidate, stillEligible, plan.activeUid));
+                results.push(reclaim(candidate, stillEligible, plan.activeUid, timing));
             } catch (error) {
                 const home = path.join(root, 'oap_' + candidate.uid);
                 if (fs.existsSync(transactionFile) || !fs.existsSync(home) ||
@@ -480,6 +491,10 @@ function execute(plans, getPlans) {
                     writeRecord(pendingFile, pending);
                     continue;
                 }
+            } finally {
+                const elapsed = process.hrtime(started);
+                log('timing', {uid:candidate.uid, app:plan.name,
+                    totalMs:Math.round(elapsed[0] * 1000 + elapsed[1] / 1e6), phases:timing});
             }
         }
         plan.review.splice(candidateIndex, 1);
@@ -489,16 +504,34 @@ function execute(plans, getPlans) {
     return results;
 }
 
-function run(plans, getPlans) {
+function saveInventory(report, results, outcome) {
+    if (!report) return;
+    try {
+        const current = path.join(storage, 'uid-report.json');
+        if (fs.existsSync(current)) writeRecord(current + '.previous', JSON.parse(fs.readFileSync(current,'utf8')));
+        const after = report.after(results);
+        writeRecord(current, {at:new Date().toISOString(),
+            boot:fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),
+            outcome, before:report.before, after:after.totals, apps:after.apps});
+        log('inventory', {before:report.before, after:after.totals, report:'uid-report.json'});
+    } catch (error) {
+        console.error('Final UID inventory unavailable: ' + error.message);
+    }
+}
+
+function run(plans, getPlans, report) {
     process.umask(0o077);
     if (!fs.existsSync(storage)) fs.mkdirSync(storage, 0o700);
     expireLogs();
     log('started', { groups: plans.map(plan => plan.name) });
+    const results = [];
     try {
-        const results = execute(plans, getPlans);
+        execute(plans, getPlans, results);
+        saveInventory(report, results, 'finished');
         log('finished', { released: results.map(row => row.uid) });
         return results;
     } catch (error) {
+        saveInventory(report, results, 'stopped');
         log('stopped', { reason: error.message });
         throw error;
     }

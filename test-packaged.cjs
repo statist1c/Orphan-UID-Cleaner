@@ -99,6 +99,29 @@ function inventory() {
     })) };
 }
 const plans=()=>cleanupPlans(inventory(),2);
+if(mode==='report') {
+    const {summarize,inspectOwnership}=require(source+'/cleaner');
+    const before={slots:[{uid:12203,state:'registered'},{uid:12204,state:'held',name:'x_call'},
+        {uid:12205,state:'held'},{uid:12206,state:'free'}]};
+    const after={slots:[{uid:12203,state:'registered'},{uid:12204,state:'free'},
+        {uid:12205,state:'held'},{uid:12208,state:'held',name:'x_call'}]};
+    const spec={before:summarize(before).totals,after:released=>summarize(after,released)};
+    assert(inspectOwnership(12204).paths.includes('var/opt/public/oap/oap_12204/source/package.json'));
+    const result=worker.run(cleanupPlans(inventory()),plans,spec);
+    assert.deepStrictEqual(result.map(row=>row.uid),[12204,12205,12206,12207]);
+    const file=storage+'/uid-report.json';
+    const report=JSON.parse(fs.readFileSync(file,'utf8'));
+    assert.deepStrictEqual(report.before,{free:1,held:2,registered:1});
+    assert.deepStrictEqual(report.apps.find(group=>group.app==='x_call').orphaned,[12208]);
+    assert.deepStrictEqual(report.apps.find(group=>group.app==='x_call').released,[12204,12205,12206,12207]);
+    assert.deepStrictEqual(report.apps.find(group=>group.app===null).orphaned,[12205]);
+    const events=fs.readFileSync(storage+'/cleanup.jsonl','utf8').trim().split('\n').map(JSON.parse);
+    assert(events.some(row=>row.event==='timing' && Number.isFinite(row.phases.backupMs)));
+    worker.run([],plans,spec);
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(file+'.previous','utf8')),report);
+    console.log('PASS report');
+    process.exit(0);
+}
 if(mode==='priority') {
     state.get(blocked)[3]++;
     create(storage);

@@ -20,7 +20,7 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.3.7** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.3.8** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
@@ -109,6 +109,20 @@ The five smartinterior homes recovered manually were about 71 MB each and contai
 ### Prioritized backlog and quota diagnostics in 0.3.7
 
 On each boot the worker considers untried candidates before retrying previously deferred candidates. Quota skips distinguish a missing row from a mismatch and report the charged inode count, the count found in the candidate homes, and the number of homes examined. All 16 packaged Docker scenarios passed, including backlog priority and quota mismatch reporting.
+
+### UID reports and timing in 0.3.8
+
+The worker writes `/var/opt/orphan-uid-cleaner/recovery/uid-report.json` after a run. It contains the boot ID, free/held/registered totals before and after, and each app's remaining and released UID lists with counts. Held slots without a readable app name appear in a group with `app: null`. The two most recent reports are kept using `uid-report.json` and `uid-report.json.previous`. The counts come from the public homes, registry, UID reservations and quota listing. The cleanup backlog counts pending work and can be smaller than the held total.
+
+The persistent `cleanup.jsonl` also records per-candidate timing in milliseconds, including completed ownership, backup, recheck and release phases. A shortfall in accounted-for quota inodes can be investigated over an authorized MGU shell with the bounded, read-only inspector. For example, for held UID 12203:
+
+```sh
+node /var/opt/orphan-uid-cleaner/current/cleaner.js --inspect-uid 12203
+```
+
+The inspector lists UID-owned paths under the public app tree and personal storage without following symlinks or crossing filesystem boundaries inside either tree. It marks results truncated when it reaches its scan budget. Redact profile identifiers and share only relevant entries.
+
+All 17 packaged Docker scenarios passed, including grouped UID reports, report rotation, stage timings and read-only ownership inspection.
 
 ### Live verification
 

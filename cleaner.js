@@ -32,23 +32,33 @@ function inventory() {
     const min = Number(range.min), max = Number(range.max);
     if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max) ||
         min < 1 || max > 65535 || min > max) throw new Error('Invalid app UID range');
-    const rows = [];
+    const reserved = new Set();
+    fs.readFileSync(path.join(manager, 'security/uids.txt'), 'utf8').split('\n').forEach(line => {
+        const match = /^(\d+)\s*=/.exec(line);
+        if (match) reserved.add(Number(match[1]));
+    });
+    const rows = [], slots = [];
     for (let uid = min; uid <= max; uid++) {
         const home = path.join(root, 'oap_' + uid);
+        const slot = {uid, state: references.has(uid) ? 'registered' :
+            held.has(uid) || reserved.has(uid) ? 'held' : 'free'};
+        slots.push(slot);
         try {
             const stat = fs.lstatSync(home);
+            if (slot.state === 'free') slot.state = 'held';
             if (!stat.isDirectory() || fs.realpathSync(home) !== home) continue;
             const source = path.join(home, 'source');
             const file = path.join(source, 'package.json');
             if (fs.realpathSync(file) !== file || !fs.lstatSync(file).isFile()) continue;
             const pkg = readJson(file);
+            if (typeof pkg.name === 'string' && pkg.name) slot.name = pkg.name;
             rows.push({ uid, name: pkg.name, version: pkg.version, native: pkg.mguLocalOnly !== true,
                 mtime: stat.mtime.getTime(), registered: references.has(uid), held: held.has(uid) });
         } catch (error) {
             if (error.code !== 'ENOENT') throw error;
         }
     }
-    return { registry, rows };
+    return { registry, rows, slots };
 }
 
 function cleanupPlans(snapshot, minimum) {
@@ -70,6 +80,50 @@ function cleanupPlans(snapshot, minimum) {
     });
 }
 
+function summarize(snapshot, released) {
+    const totals = {free:0, held:0, registered:0};
+    const groups = new Map();
+    const group = name => {
+        if (!groups.has(name)) groups.set(name, {app:name, orphaned:[], released:[]});
+        return groups.get(name);
+    };
+    snapshot.slots.forEach(slot => {
+        totals[slot.state]++;
+        if (slot.state === 'held') group(slot.name || null).orphaned.push(slot.uid);
+    });
+    (released || []).forEach(row => group(row.app).released.push(row.uid));
+    return {totals, apps:Array.from(groups.values()).map(item =>
+        Object.assign(item, {orphanedCount:item.orphaned.length, releasedCount:item.released.length}))
+        .sort((a,b) => b.orphanedCount - a.orphanedCount || String(a.app).localeCompare(String(b.app)))};
+}
+
+function inspectOwnership(uid) {
+    const inv = inventory();
+    if (!inv.slots.some(slot => slot.uid === uid && slot.state === 'held')) {
+        throw new Error('Expected a held UID in the app pool');
+    }
+    const paths = [];
+    let visited = 0, truncated = false;
+    const deadline = Date.now() + 12000;
+    function walk(file, dev) {
+        if (++visited > 75000 || Date.now() > deadline) { truncated = true; return; }
+        const stat = fs.lstatSync(file);
+        if (stat.dev !== dev) return;
+        if (stat.uid === uid) paths.push(file.slice(1));
+        if (stat.isDirectory()) {
+            for (const name of fs.readdirSync(file)) {
+                if (truncated) break;
+                walk(path.join(file,name),dev);
+            }
+        }
+    }
+    const bases = [root, '/var/opt/personal'];
+    bases.forEach(base => {
+        if (fs.existsSync(base) && fs.realpathSync(base) === base) walk(base,fs.lstatSync(base).dev);
+    });
+    return {uid, found:paths.length, paths, visited, truncated};
+}
+
 function scan() {
     try {
         const plans = cleanupPlans(inventory());
@@ -86,9 +140,19 @@ if (require.main === module) {
             if (!process.env.INVOCATION_ID || process.getuid() !== 0) {
                 throw new Error('Cleanup must start via the boot service');
             }
-            console.log(JSON.stringify(require('./boot-cleanup').run(getPlans(), () => getPlans(2))));
+            const before = inventory();
+            console.log(JSON.stringify(require('./boot-cleanup').run(cleanupPlans(before), () => getPlans(2),
+                {before:summarize(before).totals, after:released => summarize(inventory(),released)})));
         } catch (error) {
             console.error('Cleanup stopped:', error.message);
+            process.exitCode = 1;
+        }
+    } else if (process.argv[2] === '--inspect-uid') {
+        try {
+            if (!/^\d+$/.test(process.argv[3] || '')) throw new Error('Expected a numeric UID');
+            console.log(JSON.stringify(inspectOwnership(Number(process.argv[3]))));
+        } catch (error) {
+            console.error(error.message);
             process.exitCode = 1;
         }
     } else if (process.argv[2] === '--once') {
@@ -107,4 +171,4 @@ if (require.main === module) {
     }
 }
 
-module.exports = { cleanupPlans };
+module.exports = { cleanupPlans, summarize, inspectOwnership };
