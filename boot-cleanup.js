@@ -8,7 +8,7 @@ const { execFileSync } = require('child_process');
 const storage = '/var/opt/orphan-uid-cleaner/recovery';
 const root = '/var/opt/public/oap';
 const quotaPath = '/var/opt';
-const maxBytes = 32 * 1024 * 1024;
+const maxBytes = 96 * 1024 * 1024;
 
 function command(file, args, options) {
     return execFileSync(file, args, Object.assign({ timeout: 15000, maxBuffer: maxBytes }, options));
@@ -105,7 +105,7 @@ function snapshot(home, uid, owner, archiveName) {
             throw new Error('Unsupported file type at ' + relative);
         }
         if (!stat.isDirectory() && stat.nlink !== 1) throw new Error('Multiple hard links at ' + relative);
-        if (!/^[\w./@+-]+$/.test(file)) throw new Error('Unsupported path at ' + JSON.stringify(relative));
+        if (!/^[\w ./@+-]+$/.test(file)) throw new Error('Unsupported path at ' + JSON.stringify(relative));
         const link = stat.isSymbolicLink() ? fs.readlinkSync(file) : null;
         if (link !== null && !/^[\w./@+-]+$/.test(link)) {
             throw new Error('Unsupported symlink target at ' + relative);
@@ -201,8 +201,8 @@ function checkSpace() {
     const columns = lines[lines.length - 1].trim().split(/\s+/);
     const available = Number(columns[3]);
     if (lines.length < 2 || !/^\d+$/.test(columns[3] || '') ||
-        available < (maxBytes + 64 * 1024 * 1024) / 1024) {
-        throw new Error('Insufficient verified free space for backup and 64 MiB reserve');
+        available < (2 * maxBytes + 64 * 1024 * 1024) / 1024) {
+        throw new Error('Insufficient verified free space for archive, verification and 64 MiB reserve');
     }
 }
 
@@ -347,6 +347,32 @@ function finishTransaction(transaction, recovering) {
     return { uid, app: manifest.name };
 }
 
+function verifyArchive(archive, backup, rows) {
+    const names = command('tar', ['-tzf', archive], { encoding: 'utf8' }).trim().split('\n')
+        .map(name => name.replace(/\/$/, '')).sort();
+    if (JSON.stringify(names) !== JSON.stringify(rows.map(row => row.name).sort())) throw new Error('Archive entries differ');
+    const verification = fs.mkdtempSync(path.join(backup, 'verify-'));
+    function remove(file) {
+        if (fs.lstatSync(file).isDirectory()) {
+            fs.readdirSync(file).forEach(name => remove(path.join(file, name)));
+            fs.rmdirSync(file);
+        } else fs.unlinkSync(file);
+    }
+    try {
+        command('tar', ['-xf', archive, '-C', verification, '--no-same-owner', '--no-acls', '--no-xattrs', '--no-fflags'],
+            {timeout: 20000});
+        for (const row of rows) {
+            const file = path.join(verification, row.name);
+            if (fs.realpathSync(path.dirname(file)) !== path.dirname(file)) throw new Error('Archive parent changed');
+            const stat = fs.lstatSync(file);
+            const matches = row.dir ? stat.isDirectory() : row.link !== null ?
+                stat.isSymbolicLink() && fs.readlinkSync(file) === row.link :
+                stat.isFile() && stat.size === row.size && digest(fs.readFileSync(file)) === row.sha256;
+            if (!matches) throw new Error('Archive data differs at ' + row.name);
+        }
+    } finally { remove(verification); }
+}
+
 function reclaim(candidate, refreshPlan, activeUid) {
     const uid = candidate.uid;
     const homes = cleanupRoots(uid);
@@ -368,23 +394,7 @@ function reclaim(candidate, refreshPlan, activeUid) {
     const archive = path.join(backup, 'home.tgz');
     command('tar', ['-czf', archive, '--format', 'pax', '--acls', '--xattrs', '--fflags',
         '-C', '/'].concat(homes.map(home => home.slice(1))));
-    const names = command('tar', ['-tzf', archive], { encoding: 'utf8' }).trim().split('\n')
-        .map(name => name.replace(/\/$/, '')).sort();
-    if (JSON.stringify(names) !== JSON.stringify(rows.map(row => row.name).sort())) throw new Error('Archive entries differ');
-    const links = rows.filter(row => row.link !== null);
-    if (links.length) {
-        const listing = command('tar', ['-tvf', archive], { encoding: 'utf8' }).split('\n');
-        for (const row of links) {
-            if (listing.filter(line => line.startsWith('l') && line.endsWith(' ' + row.name + ' -> ' + row.link)).length !== 1) {
-                throw new Error('Archive symlink differs at ' + row.name);
-            }
-        }
-    }
-    for (const row of rows) {
-        if (!row.dir && row.link === null && digest(command('tar', ['-xOf', archive, row.name])) !== row.sha256) {
-            throw new Error('Archive data differs');
-        }
-    }
+    verifyArchive(archive, backup, rows);
     fs.writeFileSync(path.join(backup, 'manifest.json'), JSON.stringify({
         uid, name: candidate.name, activeUid, homes, mtime: candidate.mtime, quota: held, archiveSha256: digest(fs.readFileSync(archive)), rows
     }), { mode: 0o600 });

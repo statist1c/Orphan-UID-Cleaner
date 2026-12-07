@@ -20,7 +20,7 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.3.5** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.3.6** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
@@ -101,6 +101,10 @@ The archive and recovery transaction now include matching personal profile homes
 The cleaner can archive the two known trigger state filenames found inside other obsolete public homes during manual cleanup. It verifies the owning UID belongs to an unregistered native trigger home with a registered counterpart and a quota hold. It releases the host UID first. Candidates with outside ownership stay queued for rechecking on a later boot. The worker preserves an unrelated or registered owner and never changes the foreign UID's quota during host cleanup.
 
 Fourteen packaged Docker scenarios passed, including the supported cross-home files and refusal when their owner is registered.
+
+### Larger BMW homes in 0.3.6
+
+The five smartinterior homes recovered manually were about 71 MB each and contained filenames with spaces. The worker now handles those paths and allows up to 96 MiB of file contents per candidate. It verifies files and symlink targets in one private archive extraction, then removes the verification copy. The disk space check allows room for both copies and a 64 MiB reserve. All 15 packaged Docker scenarios passed, including a 70 MiB fixture with filenames containing spaces.
 
 ### Live verification
 

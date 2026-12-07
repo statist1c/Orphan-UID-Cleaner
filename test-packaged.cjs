@@ -51,6 +51,11 @@ if (mode === 'cross' || mode === 'cross-live') {
     fs.chownSync(file,12209,12209);
     fs.utimesSync(home(12204),12204,12204);
 }
+if (mode === 'large') {
+    const data=Buffer.alloc(10*1024*1024,65);
+    for(let n=0;n<7;n++) fs.writeFileSync(home(12204)+'/source/Function Test '+n+'.json', data);
+    fs.utimesSync(home(12204),12204,12204);
+}
 const defaultNow=Date.now;
 if(mode==='budget') {
     let calls=0;
@@ -76,8 +81,11 @@ cp.execFileSync = (file,args,options) => {
         return Buffer.alloc(0);
     }
     if(file==='tar') {
-        if(mode==='archive' && args[0]==='-xOf') return Buffer.from('corrupt');
-        return original('bsdtar',args,options);
+        const output=original('bsdtar',args,options);
+        if(mode==='archive' && args[0]==='-xf') {
+            fs.writeFileSync(path.join(args[3], 'var/opt/public/oap/oap_12204/source/package.json'), 'corrupt');
+        }
+        return output;
     }
     return original(file,args,options);
 };
@@ -132,7 +140,7 @@ if(['interrupt','reassigned','partial','profile-interrupt'].includes(mode)) {
 
 } else {
     const result=worker.run(cleanupPlans(inventory()),plans).map(row=>row.uid);
-    const expected=['success','profiles','cross'].includes(mode)?[12204,12205,12206,12207]:['outside','cross-live'].includes(mode)?[12205,12206,12207]:mode==='budget'?result:[];
+    const expected=['success','profiles','cross','large'].includes(mode)?[12204,12205,12206,12207]:['outside','cross-live'].includes(mode)?[12205,12206,12207]:mode==='budget'?result:[];
     assert.deepStrictEqual(result,expected);
     assert.deepStrictEqual(events,expected);
     if(mode==='budget') {
