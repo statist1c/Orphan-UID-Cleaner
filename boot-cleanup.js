@@ -377,6 +377,7 @@ function reclaim(candidate, refreshPlan, activeUid) {
     const uid = candidate.uid;
     const homes = cleanupRoots(uid);
     const held = quota(uid);
+    if (!held) throw new Error('UID quota row is missing');
     const owner = fs.lstatSync(path.join(root, 'oap_12201')).uid;
     const scan = roots => roots.reduce((all, home) => {
         checkReferences(uid, home);
@@ -386,8 +387,10 @@ function reclaim(candidate, refreshPlan, activeUid) {
     if (rows.length > 2000 || rows.reduce((total,row) => total + row.size, 0) > maxBytes) {
         throw new Error('Combined app and profile homes exceed backup budget');
     }
-    if (!held || !held[3] || held[3] !== rows.filter(row => row.uid === uid).length) {
-        throw new Error('UID ownership extends beyond the verified app and profile homes, or quota is missing');
+    const owned = rows.filter(row => row.uid === uid).length;
+    if (!held[3] || held[3] !== owned) {
+        throw new Error('UID quota ownership mismatch: quota=' + held[3] +
+            ', archived=' + owned + ', homes=' + homes.length);
     }
     checkSpace();
     const backup = fs.mkdtempSync(path.join(storage, uid + '-'));
@@ -443,13 +446,19 @@ function execute(plans, getPlans) {
             log('deferred', { reason: limit, attempted, backlog });
             break;
         }
-        const index = pending.findIndex(batch => batch.review.some(row => !retry.has(row.uid)));
+        let untried = true;
+        const eligible = row => !retry.has(row.uid) && (!untried || !row.deferred);
+        let index = pending.findIndex(batch => batch.review.some(eligible));
         if (index < 0) {
-            log('deferred', { reason: 'outside-ownership', attempted, backlog });
+            untried = false;
+            index = pending.findIndex(batch => batch.review.some(eligible));
+        }
+        if (index < 0) {
+            log('deferred', { reason: 'retry-on-next-boot', attempted, backlog });
             break;
         }
         const plan = pending[index];
-        const candidateIndex = plan.review.findIndex(row => !retry.has(row.uid));
+        const candidateIndex = plan.review.findIndex(eligible);
         const candidate = plan.review[candidateIndex];
         const stillEligible = () => getPlans().some(latest =>
             latest.name === plan.name && latest.activeUid === plan.activeUid &&
@@ -465,8 +474,10 @@ function execute(plans, getPlans) {
                     fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) throw error;
                 log('skipped', { uid: candidate.uid, reason: error.message });
                 console.error('Skipped UID ' + candidate.uid + ': ' + error.message);
-                if (/UID ownership extends beyond|Insufficient verified free space/.test(error.message)) {
+                if (/UID quota (ownership mismatch|row is missing)|Insufficient verified free space/.test(error.message)) {
+                    candidate.deferred = true;
                     retry.add(candidate.uid);
+                    writeRecord(pendingFile, pending);
                     continue;
                 }
             }

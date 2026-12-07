@@ -83,7 +83,8 @@ cp.execFileSync = (file,args,options) => {
     if(file==='tar') {
         const output=original('bsdtar',args,options);
         if(mode==='archive' && args[0]==='-xf') {
-            fs.writeFileSync(path.join(args[3], 'var/opt/public/oap/oap_12204/source/package.json'), 'corrupt');
+            const extracted=path.join(args[3], 'var/opt/public/oap');
+            fs.writeFileSync(path.join(extracted, fs.readdirSync(extracted)[0], 'source/package.json'), 'corrupt');
         }
         return output;
     }
@@ -98,6 +99,19 @@ function inventory() {
     })) };
 }
 const plans=()=>cleanupPlans(inventory(),2);
+if(mode==='priority') {
+    state.get(blocked)[3]++;
+    create(storage);
+    const batch=cleanupPlans(inventory());
+    batch[0].review[0].deferred=true;
+    fs.writeFileSync(storage+'/pending.json',JSON.stringify(batch));
+    assert.deepStrictEqual(worker.run(batch,plans).map(row=>row.uid),[12205,12206,12207]);
+    const entries=fs.readFileSync(storage+'/cleanup.jsonl','utf8').trim().split('\n').map(JSON.parse);
+    assert(entries.findIndex(row=>row.event==='released')<entries.findIndex(row=>row.event==='skipped'));
+    assert(entries.some(row=>row.event==='skipped' && row.reason.includes('quota=2, archived=1')));
+    console.log('PASS priority');
+    process.exit(0);
+}
 if(mode==='logs') {
     create(storage);
     const previous=storage+'/cleanup.jsonl.previous', current=storage+'/cleanup.jsonl';
