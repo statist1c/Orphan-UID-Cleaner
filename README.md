@@ -20,7 +20,7 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.3.8** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.3.9** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
@@ -123,6 +123,12 @@ node /var/opt/orphan-uid-cleaner/current/cleaner.js --inspect-uid 12203
 The inspector lists UID-owned paths under the public app tree and personal storage without following symlinks or crossing filesystem boundaries inside either tree. It marks results truncated when it reaches its scan budget. Redact profile identifiers and share only relevant entries.
 
 All 17 packaged Docker scenarios passed, including grouped UID reports, report rotation, stage timings and read-only ownership inspection.
+
+### Unexpected owner diagnostics in 0.3.9
+
+When an attempted candidate contains a file owned by an unexpected UID, the cleaner records an `ownership-diagnostic` entry in `cleanup.jsonl`. It includes the owner UID and GID, relative path, file type and link count, local account and app registry matches, and process ownership and open or mapped references visible during the bounded scan. An empty reference list is only an observation made at cleanup time. The candidate stays protected while the owner is unexplained.
+
+All 18 packaged Docker scenarios passed, including a UID 12000 file under `share/countlyFiles/`. The fixture confirmed that the worker logged its findings, preserved the affected home and continued with other eligible homes.
 
 ### Live verification
 

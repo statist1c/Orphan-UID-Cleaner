@@ -56,6 +56,14 @@ if (mode === 'large') {
     for(let n=0;n<7;n++) fs.writeFileSync(home(12204)+'/source/Function Test '+n+'.json', data);
     fs.utimesSync(home(12204),12204,12204);
 }
+if(mode==='owner-diagnostic') {
+    const directory=home(blocked)+'/share/countlyFiles';
+    create(directory);
+    const file=directory+'/events.json';
+    fs.writeFileSync(file,'{}');
+    fs.chownSync(file,12000,12000);
+    fs.utimesSync(home(blocked),blocked,blocked);
+}
 const defaultNow=Date.now;
 if(mode==='budget') {
     let calls=0;
@@ -177,7 +185,7 @@ if(['interrupt','reassigned','partial','profile-interrupt'].includes(mode)) {
 
 } else {
     const result=worker.run(cleanupPlans(inventory()),plans).map(row=>row.uid);
-    const expected=['success','profiles','cross','large'].includes(mode)?[12204,12205,12206,12207]:['outside','cross-live'].includes(mode)?[12205,12206,12207]:mode==='budget'?result:[];
+    const expected=['success','profiles','cross','large'].includes(mode)?[12204,12205,12206,12207]:['outside','cross-live','owner-diagnostic'].includes(mode)?[12205,12206,12207]:mode==='budget'?result:[];
     assert.deepStrictEqual(result,expected);
     assert.deepStrictEqual(events,expected);
     if(mode==='budget') {
@@ -188,6 +196,14 @@ if(['interrupt','reassigned','partial','profile-interrupt'].includes(mode)) {
         worker.run([],plans);
         assert(events.length>first.length);
         assert.strictEqual(new Set(events).size,events.length);
+    }
+    if(mode==='owner-diagnostic') {
+        const events=fs.readFileSync(storage+'/cleanup.jsonl','utf8').trim().split('\n').map(JSON.parse);
+        const diagnostic=events.find(row=>row.event==='ownership-diagnostic');
+        assert.equal(diagnostic.ownerUid,12000);
+        assert.equal(diagnostic.relative,'share/countlyFiles/events.json');
+        assert(Array.isArray(diagnostic.references));
+        assert(fs.existsSync(home(blocked)));
     }
     if(mode==='lowspace') {
         assert(!fs.readdirSync(storage).some(n=>/^\d+-/.test(n)));

@@ -82,6 +82,77 @@ function verifyTriggerOwner(uid) {
     }
 }
 
+function unexpectedOwner(file, relative, stat, reason) {
+    const error = new Error('Unexpected owner UID ' + stat.uid + ' at ' + relative + (reason ? ': ' + reason : ''));
+    error.ownerDetails = {file, relative, ownerUid:stat.uid, ownerGid:stat.gid,
+        dev:stat.dev, inode:stat.ino, links:stat.nlink, size:stat.size,
+        type:stat.isFile() ? 'file' : stat.isDirectory() ? 'directory' : stat.isSymbolicLink() ? 'symlink' : 'other'};
+    return error;
+}
+
+function diagnoseOwner(uid, details) {
+    const {file,dev,inode} = details;
+    const report = Object.assign({}, details);
+    delete report.file;
+    delete report.dev;
+    delete report.inode;
+    report.uid = uid;
+    report.account = null;
+    report.registryApps = [];
+    report.ownerProcesses = [];
+    report.references = [];
+    report.incomplete = false;
+    try {
+        fs.readFileSync('/etc/passwd','utf8').split('\n').forEach(line => {
+            const fields = line.split(':');
+            if (Number(fields[2]) === report.ownerUid && fields[0]) report.account = fields[0];
+        });
+    } catch (error) { report.incomplete = true; }
+    try {
+        const directory = path.join(root,'oap_12201/data/apps');
+        fs.readdirSync(directory).filter(name => name.endsWith('.json')).forEach(name => {
+            const info = JSON.parse(fs.readFileSync(path.join(directory,name),'utf8'));
+            if (Number(info.userId) === report.ownerUid) report.registryApps.push(name.slice(0,-5));
+        });
+    } catch (error) { report.incomplete = true; }
+    const deadline = Date.now() + 1000;
+    let checked = 0;
+    try {
+        for (const pid of fs.readdirSync('/proc').filter(name => /^\d+$/.test(name))) {
+            if (Date.now() >= deadline || checked >= 3000) { report.incomplete = true; break; }
+            const proc = '/proc/' + pid;
+            try {
+                const status = fs.readFileSync(proc+'/status','utf8');
+                const ids = /^Uid:\s+(.*)$/m.exec(status);
+                const name = (/^Name:\s+(.*)$/m.exec(status) || [null,''])[1].slice(0,32);
+                if (ids && ids[1].trim().split(/\s+/).includes(String(report.ownerUid)) && report.ownerProcesses.length < 20) {
+                    report.ownerProcesses.push({pid:Number(pid), name});
+                }
+                const fds = fs.readdirSync(proc+'/fd');
+                for (const fd of fds) {
+                    if (Date.now() >= deadline || checked++ >= 3000) { report.incomplete = true; break; }
+                    try {
+                        const candidate = fs.statSync(proc+'/fd/'+fd);
+                        if (candidate.dev === dev && candidate.ino === inode && report.references.length < 20) {
+                            report.references.push({pid:Number(pid),name,kind:'open'});
+                            break;
+                        }
+                    } catch (error) {
+                        if (error.code !== 'ENOENT' && error.code !== 'ESRCH') report.incomplete = true;
+                    }
+                }
+                if (fs.readFileSync(proc+'/maps','utf8').split('\n').some(line => line.endsWith(' '+file) ||
+                    line.endsWith(' '+file+' (deleted)')) && report.references.length < 20) {
+                    report.references.push({pid:Number(pid),name,kind:'mapped'});
+                }
+            } catch (error) {
+                if (error.code !== 'ENOENT' && error.code !== 'ESRCH') report.incomplete = true;
+            }
+        }
+    } catch (error) { report.incomplete = true; }
+    return report;
+}
+
 function snapshot(home, uid, owner, archiveName) {
     const rows = [];
     const dev = fs.lstatSync(home).dev;
@@ -94,10 +165,11 @@ function snapshot(home, uid, owner, archiveName) {
         if (stat.uid !== uid && stat.uid !== owner) {
             if (!/^var\/opt\/public\/oap\/oap_\d+$/.test(archiveName || '') ||
                 !stat.isFile() || !/^share\/trigger_service\/persist_(privacySettings|cbs)Trigger\.json$/.test(relative)) {
-                throw new Error('Unexpected owner UID ' + stat.uid + ' at ' + relative);
+                throw unexpectedOwner(file, relative, stat);
             }
             if (!triggerOwners.has(stat.uid)) {
-                verifyTriggerOwner(stat.uid);
+                try { verifyTriggerOwner(stat.uid); }
+                catch (error) { throw unexpectedOwner(file, relative, stat, error.message); }
                 triggerOwners.add(stat.uid);
             }
         }
@@ -484,6 +556,7 @@ function execute(plans, getPlans, results) {
                 if (fs.existsSync(transactionFile) || !fs.existsSync(home) ||
                     fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) throw error;
                 log('skipped', { uid: candidate.uid, reason: error.message });
+                if (error.ownerDetails) log('ownership-diagnostic', diagnoseOwner(candidate.uid, error.ownerDetails));
                 console.error('Skipped UID ' + candidate.uid + ': ' + error.message);
                 if (/UID quota (ownership mismatch|row is missing)|Insufficient verified free space/.test(error.message)) {
                     candidate.deferred = true;
