@@ -502,7 +502,7 @@ function reclaim(candidate, refreshPlan, activeUid, timing) {
     return outcome;
 }
 
-function execute(plans, getPlans, results, skips) {
+function execute(plans, getPlans, results, skips, summary) {
     if (fs.existsSync(transactionFile)) {
         const recovered = finishTransaction(JSON.parse(fs.readFileSync(transactionFile, 'utf8')), true);
         if (recovered) results.push(recovered);
@@ -527,6 +527,7 @@ function execute(plans, getPlans, results, skips) {
         const limit = Date.now() >= deadline ? 'time-budget' :
             fs.readdirSync(storage).filter(name => /^\d+-/.test(name)).length >= 100 ? 'backup-cap' : null;
         if (limit) {
+            summary.stopReason = limit;
             log('deferred', { reason: limit, attempted, backlog });
             break;
         }
@@ -538,7 +539,8 @@ function execute(plans, getPlans, results, skips) {
             index = pending.findIndex(batch => batch.review.some(eligible));
         }
         if (index < 0) {
-            log('deferred', { reason: 'retry-on-next-boot', attempted, backlog });
+            summary.stopReason = 'retry-on-next-boot';
+            log('deferred', { reason: summary.stopReason, attempted, backlog });
             break;
         }
         const plan = pending[index];
@@ -550,9 +552,12 @@ function execute(plans, getPlans, results, skips) {
                 row.uid === candidate.uid && row.mtime === candidate.mtime && row.version === candidate.version));
         if (stillEligible()) {
             attempted++;
+            summary.attempted++;
+            let released = false;
             const timing = {}, started = process.hrtime();
             try {
                 results.push(reclaim(candidate, stillEligible, plan.activeUid, timing));
+                released = true;
             } catch (error) {
                 const home = path.join(root, 'oap_' + candidate.uid);
                 if (fs.existsSync(transactionFile) || !fs.existsSync(home) ||
@@ -563,14 +568,16 @@ function execute(plans, getPlans, results, skips) {
                 console.error('Skipped UID ' + candidate.uid + ': ' + error.message);
                 if (/UID quota (ownership mismatch|row is missing)|Insufficient verified free space/.test(error.message)) {
                     candidate.deferred = true;
+                    candidate.deferReason = error.message;
                     retry.add(candidate.uid);
                     writeRecord(pendingFile, pending);
                     continue;
                 }
             } finally {
                 const elapsed = process.hrtime(started);
-                log('timing', {uid:candidate.uid, app:plan.name,
-                    totalMs:Math.round(elapsed[0] * 1000 + elapsed[1] / 1e6), phases:timing});
+                const totalMs = Math.round(elapsed[0] * 1000 + elapsed[1] / 1e6);
+                if (released) summary.successful.push(Object.assign({totalMs},timing));
+                log('timing', {uid:candidate.uid, app:plan.name,totalMs,phases:timing});
             }
         }
         plan.review.splice(candidateIndex, 1);
@@ -580,16 +587,17 @@ function execute(plans, getPlans, results, skips) {
     return results;
 }
 
-function saveInventory(report, results, outcome, skips) {
+function saveInventory(report, results, outcome, skips, runSummary) {
     if (!report) return;
     try {
         const current = path.join(storage, 'uid-report.json');
-        if (fs.existsSync(current)) writeRecord(current + '.previous', JSON.parse(fs.readFileSync(current,'utf8')));
+        const previous = fs.existsSync(current) ? JSON.parse(fs.readFileSync(current,'utf8')) : null;
+        if (previous) writeRecord(current + '.previous', previous);
         const pending = fs.existsSync(pendingFile) ? JSON.parse(fs.readFileSync(pendingFile, 'utf8')) : [];
-        const after = report.after(results, pending, skips);
+        const after = report.after(results, pending, skips, previous);
         writeRecord(current, {at:new Date().toISOString(),
             boot:fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),
-            outcome, before:report.before, after:after.totals, apps:after.apps});
+            outcome, run:runSummary, before:report.before, after:after.totals, apps:after.apps});
         log('inventory', {before:report.before, after:after.totals, report:'uid-report.json'});
     } catch (error) {
         console.error('Final UID inventory unavailable: ' + error.message);
@@ -601,15 +609,29 @@ function run(plans, getPlans, report) {
     if (!fs.existsSync(storage)) fs.mkdirSync(storage, 0o700);
     expireLogs();
     log('started', { groups: plans.map(plan => plan.name) });
-    const results = [], skips = new Map();
+    const results = [], skips = new Map(), started = process.hrtime();
+    const summary = {stopReason:'queue-drained', attempted:0, successful:[]};
+    function conclusion() {
+        const elapsed = process.hrtime(started);
+        const averages = {};
+        if (summary.successful.length) Object.keys(summary.successful[0]).forEach(phase => {
+            averages[phase] = Math.round(summary.successful.reduce((total,row) => total + row[phase],0) /
+                summary.successful.length);
+        });
+        return {elapsedMs:Math.round(elapsed[0] * 1000 + elapsed[1] / 1e6), stopReason:summary.stopReason,
+            attempted:summary.attempted, released:results.length, timedReleases:summary.successful.length, averageMs:averages};
+    }
     try {
-        execute(plans, getPlans, results, skips);
-        saveInventory(report, results, 'finished', skips);
-        log('finished', { released: results.map(row => row.uid) });
+        execute(plans, getPlans, results, skips, summary);
+        const runSummary = conclusion();
+        saveInventory(report, results, 'finished', skips, runSummary);
+        log('finished', { released: results.map(row => row.uid), summary:runSummary });
         return results;
     } catch (error) {
-        saveInventory(report, results, 'stopped', skips);
-        log('stopped', { reason: error.message });
+        summary.stopReason = 'error';
+        const runSummary = conclusion();
+        saveInventory(report, results, 'stopped', skips, runSummary);
+        log('stopped', { reason: error.message, summary:runSummary });
         throw error;
     }
 }

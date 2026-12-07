@@ -52,6 +52,8 @@ function inventory() {
             if (fs.realpathSync(file) !== file || !fs.lstatSync(file).isFile()) continue;
             const pkg = readJson(file);
             if (typeof pkg.name === 'string' && pkg.name) slot.name = pkg.name;
+            slot.version = typeof pkg.version === 'string' ? pkg.version : null;
+            slot.mtime = stat.mtime.getTime();
             rows.push({ uid, name: pkg.name, version: pkg.version, native: pkg.mguLocalOnly !== true,
                 mtime: stat.mtime.getTime(), registered: references.has(uid), held: held.has(uid) });
         } catch (error) {
@@ -80,7 +82,7 @@ function cleanupPlans(snapshot, minimum) {
     });
 }
 
-function summarize(snapshot, released, pending, skips) {
+function summarize(snapshot, released, pending, skips, previous) {
     const totals = {free:0, held:0, registered:0};
     const groups = new Map();
     const group = name => {
@@ -93,6 +95,12 @@ function summarize(snapshot, released, pending, skips) {
     });
     if (pending) {
         const queued = new Map();
+        const slots = new Map(snapshot.slots.map(slot => [slot.uid,slot]));
+        const earlier = new Map();
+        if (previous && Array.isArray(previous.apps)) {
+            previous.apps.forEach(group => (group.statuses || []).forEach(row =>
+                earlier.set(row.uid, {app:group.app,row})));
+        }
         const keep = new Set();
         const threshold = new Set();
         cleanupPlans(snapshot,2).forEach(plan => {
@@ -101,12 +109,29 @@ function summarize(snapshot, released, pending, skips) {
         });
         pending.forEach(plan => plan.review.forEach(row => queued.set(row.uid,row)));
         groups.forEach(item => {
+            const activeUid = snapshot.registry && snapshot.registry.get(item.app);
+            item.registeredUid = activeUid || null;
+            item.registeredVersion = (slots.get(activeUid) || {}).version || null;
+            item.ready = 0;
+            item.deferred = 0;
             item.statuses = item.orphaned.map(uid => {
-                const row = queued.get(uid);
-                const reason = skips && skips.get(uid);
-                const status = row ? (row.deferred ? 'deferred' : 'queued') : reason ? 'skipped' :
-                    keep.has(uid) ? 'newest-kept' : threshold.has(uid) ? 'below-threshold' : 'outside-queue';
-                return Object.assign({uid,status}, reason ? {reason} : {});
+                const slot = slots.get(uid), row = queued.get(uid);
+                const prior = earlier.get(uid);
+                const matches = prior && prior.app === item.app &&
+                    Number.isFinite(slot.mtime) && prior.row.mtime === slot.mtime &&
+                    prior.row.version === (slot.version || null);
+                const freshReason = skips && skips.get(uid);
+                const reason = freshReason || (row && row.deferred && row.deferReason) ||
+                    (matches && prior.row.reason);
+                const status = row ? (row.deferred ? 'deferred' : 'queued') :
+                    freshReason ? 'skipped' : keep.has(uid) ? 'newest-kept' :
+                    threshold.has(uid) ? 'below-threshold' : matches && prior.row.status === 'skipped' ?
+                    'skipped' : 'outside-queue';
+                if (status === 'queued') item.ready++;
+                if (status === 'deferred') item.deferred++;
+                return Object.assign({uid,status,version:slot.version || null,mtime:slot.mtime},
+                    reason && ['deferred','skipped'].includes(status) ?
+                        {reason,reasonFromCurrentRun:!!freshReason} : {});
             });
         });
     }
@@ -161,7 +186,7 @@ if (require.main === module) {
             }
             const before = inventory();
             console.log(JSON.stringify(require('./boot-cleanup').run(cleanupPlans(before), () => getPlans(2),
-                {before:summarize(before).totals, after:(released,pending,skips) => summarize(inventory(),released,pending,skips)})));
+                {before:summarize(before).totals, after:(released,pending,skips,previous) => summarize(inventory(),released,pending,skips,previous)})));
         } catch (error) {
             console.error('Cleanup stopped:', error.message);
             process.exitCode = 1;

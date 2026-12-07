@@ -110,12 +110,22 @@ const plans=()=>cleanupPlans(inventory(),2);
 if(mode==='statuses') {
     const {summarize}=require(source+'/cleaner');
     const snapshot=inventory();
-    snapshot.slots=snapshot.rows.map(row=>({uid:row.uid,name:row.name,state:row.registered?'registered':'held'}));
+    snapshot.slots=snapshot.rows.map(row=>({uid:row.uid,name:row.name,version:row.version,mtime:row.mtime,state:row.registered?'registered':'held'}));
     const batch=cleanupPlans(snapshot);
-    batch[0].review = [batch[0].review[0], Object.assign({},batch[0].review[1],{deferred:true})];
+    batch[0].review = [batch[0].review[0], Object.assign({},batch[0].review[1],{deferred:true,deferReason:'quota mismatch'})];
     const report=summarize(snapshot,[],batch,new Map([[12206,'test skip']]));
     assert.deepStrictEqual(report.apps[0].statuses.map(row=>row.status),
         ['queued','deferred','skipped','outside-queue','newest-kept']);
+    assert.equal(report.apps[0].ready,1);
+    assert.equal(report.apps[0].deferred,1);
+    assert.equal(report.apps[0].registeredVersion,'1');
+    assert.equal(report.apps[0].statuses[0].version,'1');
+    const next=summarize(snapshot,[],batch,new Map(),report);
+    assert.equal(next.apps[0].statuses[2].reason,'test skip');
+    assert.equal(next.apps[0].statuses[2].reasonFromCurrentRun,false);
+    snapshot.slots.find(row=>row.uid===12206).mtime++;
+    const changed=summarize(snapshot,[],batch,new Map(),report);
+    assert.equal(changed.apps[0].statuses[2].status,'outside-queue');
     console.log('PASS statuses');
     process.exit(0);
 }
@@ -132,6 +142,9 @@ if(mode==='report') {
     const file=storage+'/uid-report.json';
     const report=JSON.parse(fs.readFileSync(file,'utf8'));
     assert.deepStrictEqual(report.before,{free:1,held:2,registered:1});
+    assert.equal(report.run.stopReason,'queue-drained');
+    assert.equal(report.run.timedReleases,4);
+    assert(Number.isFinite(report.run.averageMs.backupMs));
     assert.deepStrictEqual(report.apps.find(group=>group.app==='x_call').orphaned,[12208]);
     assert.deepStrictEqual(report.apps.find(group=>group.app==='x_call').released,[12204,12205,12206,12207]);
     assert.deepStrictEqual(report.apps.find(group=>group.app===null).orphaned,[12205]);

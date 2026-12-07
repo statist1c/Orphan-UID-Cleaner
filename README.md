@@ -24,7 +24,7 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.3.10** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.4.0** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
@@ -147,6 +147,12 @@ node /var/opt/orphan-uid-cleaner/current/cleaner.js --inspect-owner 12415
 This bounded command reads the public and matching profile homes and reports unexpected owners and visible process references. It does not change homes, queues, or quotas. Redact personal information before sharing results.
 
 Reference checks now scan processes once for all relevant paths in a candidate at each verification stage. Final pre-staging checks still run. All 19 packaged Docker scenarios passed. The performance impact still needs an on-car timing comparison.
+
+### Backlog and run summaries in 0.4.0
+
+The UID report shows ready and deferred queue counts per app. Ready means the candidate is queued for an attempt. Each attempt still has to pass the cleanup checks. The report includes the registered counterpart's UID and version, and the package version for each held home when readable. It carries forward a skip reason when the home still matches the previous report by app name, UID, version and modification time.
+
+The `run` summary in `uid-report.json` and the summary in the final log event show elapsed time, stop reason, attempts, releases and average phase times for successfully timed releases. All 19 packaged Docker scenarios passed, including reason retention, version reporting, and run averages.
 
 ### Live verification
 
