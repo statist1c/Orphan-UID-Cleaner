@@ -21,6 +21,7 @@ for (let uid=12203;uid<=newest;uid++) {
     create(home(uid)+'/source');
     fs.writeFileSync(home(uid)+'/source/package.json', '{"name":"x_call","version":"1"}');
     fs.chownSync(home(uid)+'/source/package.json',uid,uid);
+    fs.symlinkSync('/usr/lib/certmgr.node', home(uid)+'/source/certmgr.node');
     fs.utimesSync(home(uid),uid,uid);
     state.set(uid,[4,100,100,1,0,0]);
 }
@@ -116,4 +117,5 @@ if(['interrupt','reassigned','partial'].includes(mode)) {
 }
 assert(fs.existsSync(home(12203)));
 assert(fs.existsSync(home(newest)));
+assert.strictEqual(fs.readlinkSync(home(newest)+'/source/certmgr.node'),'/usr/lib/certmgr.node');
 console.log('PASS '+mode);

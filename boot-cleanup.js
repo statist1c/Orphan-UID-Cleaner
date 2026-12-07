@@ -72,17 +72,25 @@ function snapshot(home, uid, owner) {
     let bytes = 0;
     function walk(file) {
         const stat = fs.lstatSync(file);
-        if (stat.dev !== dev || (stat.uid !== uid && stat.uid !== owner) ||
-            (!stat.isDirectory() && (!stat.isFile() || stat.nlink !== 1))) {
-            throw new Error('Unsupported file type, ownership or mount');
+        const relative = file.slice(home.length + 1) || '.';
+        if (stat.dev !== dev) throw new Error('Different filesystem at ' + relative);
+        if (stat.uid !== uid && stat.uid !== owner) throw new Error('Unexpected owner UID ' + stat.uid + ' at ' + relative);
+        if (!stat.isDirectory() && !stat.isFile() && !stat.isSymbolicLink()) {
+            throw new Error('Unsupported file type at ' + relative);
         }
-        if (!/^[\w./@+-]+$/.test(file)) throw new Error('Unsupported path');
+        if (!stat.isDirectory() && stat.nlink !== 1) throw new Error('Multiple hard links at ' + relative);
+        if (!/^[\w./@+-]+$/.test(file)) throw new Error('Unsupported path at ' + JSON.stringify(relative));
+        const link = stat.isSymbolicLink() ? fs.readlinkSync(file) : null;
+        if (link !== null && !/^[\w./@+-]+$/.test(link)) {
+            throw new Error('Unsupported symlink target at ' + relative);
+        }
         if (stat.isFile()) {
             bytes += stat.size;
             if (bytes > maxBytes) throw new Error('Home exceeds per-boot backup budget');
         }
         rows.push({ name: file.slice(root.length + 1), uid: stat.uid, gid: stat.gid,
             mode: stat.mode, inode: stat.ino, mtime: stat.mtime.getTime(), dir: stat.isDirectory(),
+            link,
             sha256: stat.isFile() ? digest(fs.readFileSync(file)) : null });
         if (rows.length > 2000) throw new Error('Home exceeds entry budget');
         if (stat.isDirectory()) fs.readdirSync(file).sort().forEach(name => walk(path.join(file, name)));
@@ -270,8 +278,17 @@ function reclaim(candidate, refreshPlan, activeUid) {
     const names = command('tar', ['-tzf', archive], { encoding: 'utf8' }).trim().split('\n')
         .map(name => name.replace(/\/$/, '')).sort();
     if (JSON.stringify(names) !== JSON.stringify(rows.map(row => row.name).sort())) throw new Error('Archive entries differ');
+    const links = rows.filter(row => row.link !== null);
+    if (links.length) {
+        const listing = command('tar', ['-tvf', archive], { encoding: 'utf8' }).split('\n');
+        for (const row of links) {
+            if (listing.filter(line => line.startsWith('l') && line.endsWith(' ' + row.name + ' -> ' + row.link)).length !== 1) {
+                throw new Error('Archive symlink differs at ' + row.name);
+            }
+        }
+    }
     for (const row of rows) {
-        if (!row.dir && digest(command('tar', ['-xOf', archive, row.name])) !== row.sha256) {
+        if (!row.dir && row.link === null && digest(command('tar', ['-xOf', archive, row.name])) !== row.sha256) {
             throw new Error('Archive data differs');
         }
     }
