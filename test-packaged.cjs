@@ -36,6 +36,21 @@ if(hasProfile) {
         state.get(uid)[3]++;
     }
 }
+if (mode === 'cross' || mode === 'cross-live') {
+    for (const uid of [12209,12210]) {
+        create(home(uid)+'/source');
+        fs.writeFileSync(home(uid)+'/source/package.json', '{"name":"trigger_service","version":"1"}');
+        state.set(uid,[4,100,100,1,0,0]);
+    }
+    fs.writeFileSync(manager+'/data/apps/trigger_service.json','{"userId":12210}');
+    if (mode === 'cross-live') fs.writeFileSync(manager+'/data/apps/another.json','{"userId":12209}');
+    const share=home(12204)+'/share/trigger_service';
+    create(share);
+    const file=share+'/persist_cbsTrigger.json';
+    fs.writeFileSync(file,'{}');
+    fs.chownSync(file,12209,12209);
+    fs.utimesSync(home(12204),12204,12204);
+}
 const defaultNow=Date.now;
 if(mode==='budget') {
     let calls=0;
@@ -70,7 +85,7 @@ const source='/tmp/package/files';
 const {cleanupPlans}=require(source+'/cleaner');
 const worker=require(source+'/boot-cleanup');
 function inventory() {
-    return { registry:new Map([['x_call',12203]]), rows:Array.from(state).filter(([uid])=>fs.existsSync(home(uid))).map(([uid])=>({
+    return { registry:new Map([['x_call',12203]]), rows:Array.from(state).filter(([uid])=>uid<=newest&&fs.existsSync(home(uid))).map(([uid])=>({
         uid,name:'x_call',native:true,registered:uid===12203,held:true,version:'1',mtime:fs.statSync(home(uid)).mtime.getTime()
     })) };
 }
@@ -117,7 +132,7 @@ if(['interrupt','reassigned','partial','profile-interrupt'].includes(mode)) {
 
 } else {
     const result=worker.run(cleanupPlans(inventory()),plans).map(row=>row.uid);
-    const expected=['success','profiles'].includes(mode)?[12204,12205,12206,12207]:mode==='outside'?[12205,12206,12207]:mode==='budget'?result:[];
+    const expected=['success','profiles','cross'].includes(mode)?[12204,12205,12206,12207]:['outside','cross-live'].includes(mode)?[12205,12206,12207]:mode==='budget'?result:[];
     assert.deepStrictEqual(result,expected);
     assert.deepStrictEqual(events,expected);
     if(mode==='budget') {
@@ -141,6 +156,7 @@ if(['interrupt','reassigned','partial','profile-interrupt'].includes(mode)) {
 }
 assert(fs.existsSync(home(12203)));
 assert(fs.existsSync(home(newest)));
+if(mode==='cross'||mode==='cross-live') {assert(fs.existsSync(home(12209)));assert(!events.includes(12209));}
 if(hasProfile) {
     assert(fs.existsSync(profileHome(newest)));
     assert(!fs.existsSync(profileHome(12204)));

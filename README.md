@@ -20,7 +20,7 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.3.4** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.3.5** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
@@ -95,6 +95,12 @@ The cleaner archives symbolic links as links and verifies their recorded targets
 The worker saves its place after each candidate. When the 45-second admission budget is reached, it records a deferred event and the number of unprocessed candidates, then continues on a later controller startup. Each candidate gets fresh checks before any change.
 
 The archive and recovery transaction now include matching personal profile homes. The worker reconciles quota inode ownership across the archived homes before staging. Files owned by another app UID and unexplained ownership outside those homes remain protected. The packaged Docker suite passed 12 scenarios, including profile cleanup, interruption with profile homes, and resuming a budget-limited batch.
+
+### Cross-home trigger files in 0.3.5
+
+The cleaner can archive the two known trigger state filenames found inside other obsolete public homes during manual cleanup. It verifies the owning UID belongs to an unregistered native trigger home with a registered counterpart and a quota hold. It releases the host UID first. Candidates with outside ownership stay queued for rechecking on a later boot. The worker preserves an unrelated or registered owner and never changes the foreign UID's quota during host cleanup.
+
+Fourteen packaged Docker scenarios passed, including the supported cross-home files and refusal when their owner is registered.
 
 ### Live verification
 

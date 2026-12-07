@@ -66,15 +66,41 @@ function checkReferences(uid, home) {
     });
 }
 
+function verifyTriggerOwner(uid) {
+    const home = path.join(root, 'oap_' + uid);
+    const file = path.join(home, 'source/package.json');
+    if (fs.realpathSync(file) !== file) throw new Error('Cross-owned trigger package path changed');
+    const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (pkg.name !== 'trigger_service' || pkg.mguLocalOnly === true) throw new Error('Cross-owned file does not belong to a native trigger home');
+    const registry = path.join(root, 'oap_12201/data/apps/trigger_service.json');
+    const activeUid = Number(JSON.parse(fs.readFileSync(registry, 'utf8')).userId);
+    ensureUnclaimed(uid, {name:'trigger_service', activeUid});
+    checkReferences(uid, home);
+    const usage = quota(uid);
+    if (!usage || ![1, 2, 4, 5].some(i => usage[i] > 0)) {
+        throw new Error('Cross-owned trigger UID lacks a quota hold');
+    }
+}
+
 function snapshot(home, uid, owner, archiveName) {
     const rows = [];
     const dev = fs.lstatSync(home).dev;
     let bytes = 0;
+    const triggerOwners = new Set();
     function walk(file) {
         const stat = fs.lstatSync(file);
         const relative = file.slice(home.length + 1) || '.';
         if (stat.dev !== dev) throw new Error('Different filesystem at ' + relative);
-        if (stat.uid !== uid && stat.uid !== owner) throw new Error('Unexpected owner UID ' + stat.uid + ' at ' + relative);
+        if (stat.uid !== uid && stat.uid !== owner) {
+            if (!/^var\/opt\/public\/oap\/oap_\d+$/.test(archiveName || '') ||
+                !stat.isFile() || !/^share\/trigger_service\/persist_(privacySettings|cbs)Trigger\.json$/.test(relative)) {
+                throw new Error('Unexpected owner UID ' + stat.uid + ' at ' + relative);
+            }
+            if (!triggerOwners.has(stat.uid)) {
+                verifyTriggerOwner(stat.uid);
+                triggerOwners.add(stat.uid);
+            }
+        }
         if (!stat.isDirectory() && !stat.isFile() && !stat.isSymbolicLink()) {
             throw new Error('Unsupported file type at ' + relative);
         }
@@ -398,6 +424,7 @@ function execute(plans, getPlans) {
     writeRecord(pendingFile, pending);
     const deadline = Date.now() + 45000;
     let attempted = 0;
+    const retry = new Set();
     while (pending.length) {
         const backlog = pending.reduce((total, batch) => total + batch.review.length, 0);
         const limit = Date.now() >= deadline ? 'time-budget' :
@@ -406,7 +433,14 @@ function execute(plans, getPlans) {
             log('deferred', { reason: limit, attempted, backlog });
             break;
         }
-        const plan = pending[0], candidate = plan.review[0];
+        const index = pending.findIndex(batch => batch.review.some(row => !retry.has(row.uid)));
+        if (index < 0) {
+            log('deferred', { reason: 'outside-ownership', attempted, backlog });
+            break;
+        }
+        const plan = pending[index];
+        const candidateIndex = plan.review.findIndex(row => !retry.has(row.uid));
+        const candidate = plan.review[candidateIndex];
         const stillEligible = () => getPlans().some(latest =>
             latest.name === plan.name && latest.activeUid === plan.activeUid &&
             latest.keep.uid === plan.keep.uid && latest.review.some(row =>
@@ -421,10 +455,14 @@ function execute(plans, getPlans) {
                     fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) throw error;
                 log('skipped', { uid: candidate.uid, reason: error.message });
                 console.error('Skipped UID ' + candidate.uid + ': ' + error.message);
+                if (/UID ownership extends beyond|Insufficient verified free space/.test(error.message)) {
+                    retry.add(candidate.uid);
+                    continue;
+                }
             }
         }
-        plan.review.shift();
-        if (!plan.review.length) pending.shift();
+        plan.review.splice(candidateIndex, 1);
+        if (!plan.review.length) pending.splice(index, 1);
         writeRecord(pendingFile, pending);
     }
     return results;
