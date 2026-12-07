@@ -34,7 +34,9 @@ function quota(uid) {
     return columns;
 }
 
-function checkReferences(uid, home) {
+function checkReferences(uid, homes) {
+    if (!Array.isArray(homes)) homes = [homes];
+    const inHome = target => homes.some(home => target === home || target.indexOf(home + '/') === 0);
     const controller = command('/bin/systemctl', ['show', '-p', 'ActiveState', 'oapcontroller.service'], { encoding: 'utf8' });
     if (controller.trim() !== 'ActiveState=inactive') throw new Error('OAP controller already started');
     const reserved = fs.readFileSync(path.join(root, 'oap_12201/security/uids.txt'), 'utf8');
@@ -42,7 +44,7 @@ function checkReferences(uid, home) {
     const mounts = fs.readFileSync('/proc/mounts', 'utf8').split('\n').map(line => {
         return (line.split(' ')[1] || '').replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
     });
-    if (mounts.some(mount => mount === home || mount.indexOf(home + '/') === 0)) throw new Error('Mounted home');
+    if (mounts.some(inHome)) throw new Error('Mounted home');
     fs.readdirSync('/proc').filter(pid => /^\d+$/.test(pid)).forEach(pid => {
         const proc = '/proc/' + pid;
         try {
@@ -54,12 +56,13 @@ function checkReferences(uid, home) {
             references.forEach(name => {
                 try {
                     const target = fs.readlinkSync(proc + '/' + name);
-                    if (target === home || target.indexOf(home + '/') === 0) throw new Error('Open home reference');
+                    if (inHome(target)) throw new Error('Open home reference');
                 } catch (error) {
                     if (error.code !== 'ENOENT' && error.code !== 'ESRCH') throw error;
                 }
             });
-            if (fs.readFileSync(proc + '/maps', 'utf8').includes(home + '/')) throw new Error('Mapped home reference');
+            const maps = fs.readFileSync(proc + '/maps', 'utf8');
+            if (homes.some(home => maps.includes(home + '/'))) throw new Error('Mapped home reference');
         } catch (error) {
             if (error.code !== 'ENOENT' && error.code !== 'ESRCH') throw error;
         }
@@ -234,6 +237,7 @@ function prune(app) {
     sync(storage);
 }
 
+const pendingFile = path.join(storage, 'pending.json');
 const transactionFile = path.join(storage, 'transaction.json');
 const logFile = path.join(storage, 'cleanup.jsonl');
 
@@ -344,9 +348,8 @@ function finishTransaction(transaction, recovering) {
     let rows = [];
     let toStage = [];
     const anyRetired = roots.some(entry => exists(entry.retired));
+    checkReferences(uid, roots.reduce((paths, entry) => paths.concat(entry.home, entry.retired), []));
     roots.forEach(entry => {
-        checkReferences(uid, entry.home);
-        checkReferences(uid, entry.retired);
         const live = exists(entry.home), staged = exists(entry.retired);
         if (live && staged) throw new Error('Original UID path is occupied');
         if (!live && !staged) return;
@@ -457,10 +460,10 @@ function reclaim(candidate, refreshPlan, activeUid, timing) {
     const held = quota(uid);
     if (!held) throw new Error('UID quota row is missing');
     const owner = fs.lstatSync(path.join(root, 'oap_12201')).uid;
-    const scan = roots => roots.reduce((all, home) => {
-        checkReferences(uid, home);
-        return all.concat(snapshot(home, uid, owner, home.slice(1)));
-    }, []);
+    const scan = roots => {
+        checkReferences(uid, roots);
+        return roots.reduce((all, home) => all.concat(snapshot(home, uid, owner, home.slice(1))), []);
+    };
     const rows = scan(homes);
     if (rows.length > 2000 || rows.reduce((total,row) => total + row.size, 0) > maxBytes) {
         throw new Error('Combined app and profile homes exceed backup budget');
@@ -499,7 +502,7 @@ function reclaim(candidate, refreshPlan, activeUid, timing) {
     return outcome;
 }
 
-function execute(plans, getPlans, results) {
+function execute(plans, getPlans, results, skips) {
     if (fs.existsSync(transactionFile)) {
         const recovered = finishTransaction(JSON.parse(fs.readFileSync(transactionFile, 'utf8')), true);
         if (recovered) results.push(recovered);
@@ -507,7 +510,6 @@ function execute(plans, getPlans, results) {
     if (fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) {
         throw new Error('Interrupted cleanup requires inspection');
     }
-    const pendingFile = path.join(storage, 'pending.json');
     let pending = fs.existsSync(pendingFile) ? JSON.parse(fs.readFileSync(pendingFile, 'utf8')) : [];
     plans.forEach(plan => {
         const previous = pending.find(batch => batch.name === plan.name);
@@ -555,6 +557,7 @@ function execute(plans, getPlans, results) {
                 const home = path.join(root, 'oap_' + candidate.uid);
                 if (fs.existsSync(transactionFile) || !fs.existsSync(home) ||
                     fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) throw error;
+                skips.set(candidate.uid, error.message);
                 log('skipped', { uid: candidate.uid, reason: error.message });
                 if (error.ownerDetails) log('ownership-diagnostic', diagnoseOwner(candidate.uid, error.ownerDetails));
                 console.error('Skipped UID ' + candidate.uid + ': ' + error.message);
@@ -577,12 +580,13 @@ function execute(plans, getPlans, results) {
     return results;
 }
 
-function saveInventory(report, results, outcome) {
+function saveInventory(report, results, outcome, skips) {
     if (!report) return;
     try {
         const current = path.join(storage, 'uid-report.json');
         if (fs.existsSync(current)) writeRecord(current + '.previous', JSON.parse(fs.readFileSync(current,'utf8')));
-        const after = report.after(results);
+        const pending = fs.existsSync(pendingFile) ? JSON.parse(fs.readFileSync(pendingFile, 'utf8')) : [];
+        const after = report.after(results, pending, skips);
         writeRecord(current, {at:new Date().toISOString(),
             boot:fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),
             outcome, before:report.before, after:after.totals, apps:after.apps});
@@ -597,17 +601,42 @@ function run(plans, getPlans, report) {
     if (!fs.existsSync(storage)) fs.mkdirSync(storage, 0o700);
     expireLogs();
     log('started', { groups: plans.map(plan => plan.name) });
-    const results = [];
+    const results = [], skips = new Map();
     try {
-        execute(plans, getPlans, results);
-        saveInventory(report, results, 'finished');
+        execute(plans, getPlans, results, skips);
+        saveInventory(report, results, 'finished', skips);
         log('finished', { released: results.map(row => row.uid) });
         return results;
     } catch (error) {
-        saveInventory(report, results, 'stopped');
+        saveInventory(report, results, 'stopped', skips);
         log('stopped', { reason: error.message });
         throw error;
     }
 }
 
-module.exports = { run, retainNewest };
+function inspectUnexpectedOwners(uid) {
+    const homes = cleanupRoots(uid);
+    const owner = fs.lstatSync(path.join(root, 'oap_12201')).uid;
+    const diagnostics = [];
+    let visited = 0, truncated = false;
+    const deadline = Date.now() + 5000;
+    function walk(file, home, dev) {
+        if (truncated || ++visited > 4000 || Date.now() > deadline) { truncated = true; return; }
+        const stat = fs.lstatSync(file);
+        if (stat.dev !== dev) { truncated = true; return; }
+        if (stat.uid !== uid && stat.uid !== owner) {
+            diagnostics.push(diagnoseOwner(uid, unexpectedOwner(file, file.slice(home.length + 1) || '.', stat).ownerDetails));
+            if (diagnostics.length >= 5) { truncated = true; return; }
+        }
+        if (stat.isDirectory()) {
+            for (const name of fs.readdirSync(file)) {
+                if (truncated) break;
+                walk(path.join(file, name), home, dev);
+            }
+        }
+    }
+    homes.forEach(home => walk(home, home, fs.lstatSync(home).dev));
+    return {uid, homes:homes.length, visited, truncated, diagnostics};
+}
+
+module.exports = { run, retainNewest, inspectUnexpectedOwners };

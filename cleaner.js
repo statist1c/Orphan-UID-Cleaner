@@ -80,7 +80,7 @@ function cleanupPlans(snapshot, minimum) {
     });
 }
 
-function summarize(snapshot, released) {
+function summarize(snapshot, released, pending, skips) {
     const totals = {free:0, held:0, registered:0};
     const groups = new Map();
     const group = name => {
@@ -91,6 +91,25 @@ function summarize(snapshot, released) {
         totals[slot.state]++;
         if (slot.state === 'held') group(slot.name || null).orphaned.push(slot.uid);
     });
+    if (pending) {
+        const queued = new Map();
+        const keep = new Set();
+        const threshold = new Set();
+        cleanupPlans(snapshot,2).forEach(plan => {
+            keep.add(plan.keep.uid);
+            if (plan.review.length < 4) plan.review.forEach(row => threshold.add(row.uid));
+        });
+        pending.forEach(plan => plan.review.forEach(row => queued.set(row.uid,row)));
+        groups.forEach(item => {
+            item.statuses = item.orphaned.map(uid => {
+                const row = queued.get(uid);
+                const reason = skips && skips.get(uid);
+                const status = row ? (row.deferred ? 'deferred' : 'queued') : reason ? 'skipped' :
+                    keep.has(uid) ? 'newest-kept' : threshold.has(uid) ? 'below-threshold' : 'outside-queue';
+                return Object.assign({uid,status}, reason ? {reason} : {});
+            });
+        });
+    }
     (released || []).forEach(row => group(row.app).released.push(row.uid));
     return {totals, apps:Array.from(groups.values()).map(item =>
         Object.assign(item, {orphanedCount:item.orphaned.length, releasedCount:item.released.length}))
@@ -142,9 +161,21 @@ if (require.main === module) {
             }
             const before = inventory();
             console.log(JSON.stringify(require('./boot-cleanup').run(cleanupPlans(before), () => getPlans(2),
-                {before:summarize(before).totals, after:released => summarize(inventory(),released)})));
+                {before:summarize(before).totals, after:(released,pending,skips) => summarize(inventory(),released,pending,skips)})));
         } catch (error) {
             console.error('Cleanup stopped:', error.message);
+            process.exitCode = 1;
+        }
+    } else if (process.argv[2] === '--inspect-owner') {
+        try {
+            const uid = Number(process.argv[3]);
+            if (!/^\d+$/.test(process.argv[3] || '') ||
+                !inventory().slots.some(slot => slot.uid === uid && slot.state === 'held')) {
+                throw new Error('Expected a held UID in the app pool');
+            }
+            console.log(JSON.stringify(require('./boot-cleanup').inspectUnexpectedOwners(uid)));
+        } catch (error) {
+            console.error(error.message);
             process.exitCode = 1;
         }
     } else if (process.argv[2] === '--inspect-uid') {

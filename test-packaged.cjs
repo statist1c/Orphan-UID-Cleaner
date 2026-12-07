@@ -107,6 +107,18 @@ function inventory() {
     })) };
 }
 const plans=()=>cleanupPlans(inventory(),2);
+if(mode==='statuses') {
+    const {summarize}=require(source+'/cleaner');
+    const snapshot=inventory();
+    snapshot.slots=snapshot.rows.map(row=>({uid:row.uid,name:row.name,state:row.registered?'registered':'held'}));
+    const batch=cleanupPlans(snapshot);
+    batch[0].review = [batch[0].review[0], Object.assign({},batch[0].review[1],{deferred:true})];
+    const report=summarize(snapshot,[],batch,new Map([[12206,'test skip']]));
+    assert.deepStrictEqual(report.apps[0].statuses.map(row=>row.status),
+        ['queued','deferred','skipped','outside-queue','newest-kept']);
+    console.log('PASS statuses');
+    process.exit(0);
+}
 if(mode==='report') {
     const {summarize,inspectOwnership}=require(source+'/cleaner');
     const before={slots:[{uid:12203,state:'registered'},{uid:12204,state:'held',name:'x_call'},
@@ -203,7 +215,10 @@ if(['interrupt','reassigned','partial','profile-interrupt'].includes(mode)) {
         assert.equal(diagnostic.ownerUid,12000);
         assert.equal(diagnostic.relative,'share/countlyFiles/events.json');
         assert(Array.isArray(diagnostic.references));
-        assert(fs.existsSync(home(blocked)));
+        const liveCheck = worker.inspectUnexpectedOwners(blocked);
+    assert.equal(liveCheck.diagnostics[0].ownerUid,12000);
+    assert.equal(liveCheck.diagnostics[0].relative,'share/countlyFiles/events.json');
+    assert(fs.existsSync(home(blocked)));
     }
     if(mode==='lowspace') {
         assert(!fs.readdirSync(storage).some(n=>/^\d+-/.test(n)));
