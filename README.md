@@ -1,8 +1,10 @@
 # Orphan UID Cleaner
 
-> **TEST TOOL — owner testing only.** I’ll test this on my own BMW iDrive 7 MGU over the coming days. Test baseline: MGU firmware `P18_23w44.2-1-3 mgu-high`, MainApp `8.3.2-pr-847.1` (recorded in [issue #387](https://github.com/robertnisipeanu/mgu-store/issues/387)), MGU Deploy `0.8.41`, and MGU Updater `0.8.69`. The latter two are the versions reported after the most recent updates.
+> **Still in testing on iDrive 7.** MGU Store installation has been confirmed on a car with zero free app UIDs. Subsequent on-car testing confirmed real UID recovery, including 30 UIDs across four runs on 0.3.6 and a 0.3.8 run that recovered 10 while the number of registered apps stayed at 35. The latest ownership diagnostics still need on-car feedback. [Field reports and ongoing investigation](https://github.com/robertnisipeanu/mgu-store/issues/387)
 
-**Testers and contributors wanted.** If you own an iDrive 7 MGU and would like to test the tool, or can help with diagnostics, recovery logic, or packaging, please join the discussion in [MGU Store issue #387](https://github.com/robertnisipeanu/mgu-store/issues/387).
+**Testers and contributors are welcome.** If you own an iDrive 7 MGU and want to test, we'd appreciate your firmware and tool versions, before-and-after UID counts, and redacted cleanup logs. If you'd like to contribute code, help with diagnostics, recovery logic, or packaging is welcome. [Log collection instructions](#logs-and-recovery-records) · [Join the discussion](https://github.com/robertnisipeanu/mgu-store/issues/387)
+
+The owner's test baseline is MGU firmware `P18_23w44.2-1-3 mgu-high`, MainApp `8.3.2-pr-847.1`, MGU Deploy `0.8.41`, and MGU Updater `0.8.69`.
 
 An optional MGU Store tool for BMW iDrive 7. It detects obsolete BMW app homes that still hold application UIDs and prepares recovery on the head unit. It uses JavaScript and the MGU's existing Node runtime.
 
