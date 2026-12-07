@@ -12,6 +12,9 @@ const newest = 12208;
 const blocked = 12204;
 const events = [];
 const home = uid => root+'/oap_'+uid;
+const profile = '/var/opt/personal/test/oap';
+const profileHome = uid => profile+'/oap_'+uid;
+const hasProfile = ['profiles','profile-interrupt'].includes(mode);
 const create = p => fs.mkdirSync(p,{recursive:true});
 create(manager+'/data/apps');create(manager+'/security');create(base);create(path.dirname(storage));
 fs.writeFileSync(manager+'/security/uids.txt','');
@@ -26,6 +29,18 @@ for (let uid=12203;uid<=newest;uid++) {
     state.set(uid,[4,100,100,1,0,0]);
 }
 if(mode==='outside') state.get(blocked)[3]++;
+if(hasProfile) {
+    for(let uid=12204;uid<=newest;uid++) {
+        create(profileHome(uid));
+        fs.chownSync(profileHome(uid),uid,uid);
+        state.get(uid)[3]++;
+    }
+}
+const defaultNow=Date.now;
+if(mode==='budget') {
+    let calls=0;
+    Date.now=()=>++calls<3?0:46000;
+}
 cp.execFileSync = (file,args,options) => {
     if(file==='df' && mode==='lowspace') return 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 100 99 1 99% /var/opt\n';
     if(file==='/bin/systemctl') return mode==='active'?'ActiveState=active\n':'ActiveState=inactive\n';
@@ -40,9 +55,9 @@ cp.execFileSync = (file,args,options) => {
         assert(fs.readdirSync(root).some(n=>n.startsWith('.'+uid+'-')));
         const backup=fs.readdirSync(storage).find(n=>n.startsWith(uid+'-'));
         assert(fs.existsSync(path.join(storage,backup,'manifest.json')));
-        if(inject && ['interrupt','reassigned','partial'].includes(mode)) throw Error('Injected quota failure after staging');
+        if(inject && ['interrupt','reassigned','partial','profile-interrupt'].includes(mode)) throw Error('Injected quota failure after staging');
         events.push(uid);
-        state.set(uid,[4,0,0,1,0,0]);
+        state.set(uid,[4,0,0,hasProfile?2:1,0,0]);
         return Buffer.alloc(0);
     }
     if(file==='tar') {
@@ -77,7 +92,7 @@ if(mode==='logs') {
     console.log('PASS logs');
     process.exit(0);
 }
-if(['interrupt','reassigned','partial'].includes(mode)) {
+if(['interrupt','reassigned','partial','profile-interrupt'].includes(mode)) {
     assert.throws(()=>worker.run(cleanupPlans(inventory()),plans),/Injected quota failure/);
 
     const dir=fs.readdirSync(storage).find(n=>n.startsWith(blocked+'-'));
@@ -102,9 +117,18 @@ if(['interrupt','reassigned','partial'].includes(mode)) {
 
 } else {
     const result=worker.run(cleanupPlans(inventory()),plans).map(row=>row.uid);
-    const expected=mode==='success'?[12204,12205,12206,12207]:mode==='outside'?[12205,12206,12207]:[];
+    const expected=['success','profiles'].includes(mode)?[12204,12205,12206,12207]:mode==='outside'?[12205,12206,12207]:mode==='budget'?result:[];
     assert.deepStrictEqual(result,expected);
     assert.deepStrictEqual(events,expected);
+    if(mode==='budget') {
+        Date.now=defaultNow;
+        assert(fs.readFileSync(storage+'/cleanup.jsonl','utf8').includes('time-budget'));
+        assert(JSON.parse(fs.readFileSync(storage+'/pending.json','utf8'))[0].review.length>0);
+        const first=events.slice();
+        worker.run([],plans);
+        assert(events.length>first.length);
+        assert.strictEqual(new Set(events).size,events.length);
+    }
     if(mode==='lowspace') {
         assert(!fs.readdirSync(storage).some(n=>/^\d+-/.test(n)));
         assert(fs.readFileSync(storage+'/cleanup.jsonl','utf8').includes('Insufficient verified free space'));
@@ -117,5 +141,9 @@ if(['interrupt','reassigned','partial'].includes(mode)) {
 }
 assert(fs.existsSync(home(12203)));
 assert(fs.existsSync(home(newest)));
+if(hasProfile) {
+    assert(fs.existsSync(profileHome(newest)));
+    assert(!fs.existsSync(profileHome(12204)));
+}
 assert.strictEqual(fs.readlinkSync(home(newest)+'/source/certmgr.node'),'/usr/lib/certmgr.node');
 console.log('PASS '+mode);

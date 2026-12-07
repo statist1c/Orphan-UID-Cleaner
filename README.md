@@ -10,7 +10,7 @@ An optional MGU Store tool for BMW iDrive 7. It detects obsolete BMW app homes t
 
 The service audits at startup and every 15 minutes. When five or more quota-held orphan homes match a currently registered BMW app, it selects the newest orphan to keep and lists the others oldest first. Age comes from the home directory's modification time. A higher UID breaks timestamp ties.
 
-The experimental boot worker runs before the OAP controller, with a fresh inventory. It checks reservations, process and file references, mounts, registry identity and quota inode ownership. It archives the public home on the MGU, reads back every regular file and compares its hash, saves the archive checksum and original metadata, and rechecks the candidate. It stages the home by rename, clears quota limits while the staged files still hold the UID, and verifies quota release after removing the staged files. Homes with unsupported metadata, unexplained quota ownership or profile files still charged to the UID are deferred. The worker has per-home size and entry limits, a per-start time budget and a backup count cap. A durable transaction lets the next boot resume an interrupted cleanup when the backup, remaining files, registry and quota still agree. Unrecognized staged homes and conflicting UID claims stop recovery.
+The experimental boot worker runs before the OAP controller, with a fresh inventory. It checks reservations, process and file references, mounts, registry identity and quota inode ownership. It archives the public home and matching personal profile homes on the MGU, reads back every regular file and compares its hash, saves the archive checksum and original metadata, and rechecks the candidate. It stages the home by rename, clears quota limits while the staged files still hold the UID, and verifies quota release after removing the staged files. Homes with unsupported metadata, unexplained quota ownership or files owned by another app UID are deferred. The worker has per-home size and entry limits, a per-start time budget and a backup count cap. A durable transaction lets the next boot resume an interrupted cleanup when the backup, remaining files, registry and quota still agree. Unrecognized staged homes and conflicting UID claims stop recovery.
 
 ## Install the owner test build
 
@@ -20,7 +20,7 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.3.3** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.3.4** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
@@ -88,7 +88,13 @@ All nine packaged Docker scenarios passed, including automatic resume after stag
 
 ### BMW library symlinks in 0.3.2
 
-The cleaner archives symbolic links as links and verifies their recorded targets in the archive. It removes only the link inside a reclaimed home. The packaged Docker suite passed with a representative BMW library symlink in every fixture home. The skip log identifies the specific check and relative path for tree validation failures. Quota ownership outside the archived public home still requires separate review.
+The cleaner archives symbolic links as links and verifies their recorded targets in the archive. It removes only the link inside a reclaimed home. The packaged Docker suite passed with a representative BMW library symlink in every fixture home. The skip log identifies the specific check and relative path for tree validation failures. Version 0.3.2 deferred any UID with ownership outside the public home.
+
+### Batch progress and profile homes in 0.3.4
+
+The worker saves its place after each candidate. When the 45-second admission budget is reached, it records a deferred event and the number of unprocessed candidates, then continues on a later controller startup. Each candidate gets fresh checks before any change.
+
+The archive and recovery transaction now include matching personal profile homes. The worker reconciles quota inode ownership across the archived homes before staging. Files owned by another app UID and unexplained ownership outside those homes remain protected. The packaged Docker suite passed 12 scenarios, including profile cleanup, interruption with profile homes, and resuming a budget-limited batch.
 
 ### Live verification
 

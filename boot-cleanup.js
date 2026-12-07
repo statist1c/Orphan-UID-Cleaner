@@ -66,7 +66,7 @@ function checkReferences(uid, home) {
     });
 }
 
-function snapshot(home, uid, owner) {
+function snapshot(home, uid, owner, archiveName) {
     const rows = [];
     const dev = fs.lstatSync(home).dev;
     let bytes = 0;
@@ -88,9 +88,9 @@ function snapshot(home, uid, owner) {
             bytes += stat.size;
             if (bytes > maxBytes) throw new Error('Home exceeds per-boot backup budget');
         }
-        rows.push({ name: file.slice(root.length + 1), uid: stat.uid, gid: stat.gid,
+        rows.push({ name: (archiveName || path.basename(home)) + file.slice(home.length), uid: stat.uid, gid: stat.gid,
             mode: stat.mode, inode: stat.ino, mtime: stat.mtime.getTime(), dir: stat.isDirectory(),
-            link,
+            link, size: stat.isFile() ? stat.size : 0,
             sha256: stat.isFile() ? digest(fs.readFileSync(file)) : null });
         if (rows.length > 2000) throw new Error('Home exceeds entry budget');
         if (stat.isDirectory()) fs.readdirSync(file).sort().forEach(name => walk(path.join(file, name)));
@@ -193,40 +193,102 @@ function ensureUnclaimed(uid, expected) {
     if (pkg.name !== expected.name || pkg.mguLocalOnly === true) throw new Error('Registered counterpart changed');
 }
 
+function cleanupRoots(uid) {
+    const homes = [path.join(root, 'oap_' + uid)];
+    const profiles = '/var/opt/personal';
+    if (fs.existsSync(profiles)) {
+        fs.readdirSync(profiles).sort().forEach(profile => {
+            if (!/^[\w.-]+$/.test(profile)) throw new Error('Unsupported profile directory name');
+            const home = path.join(profiles, profile, 'oap', 'oap_' + uid);
+            if (exists(home)) homes.push(home);
+        });
+    }
+    homes.forEach(home => {
+        if (!fs.lstatSync(home).isDirectory() || fs.realpathSync(home) !== home) {
+            throw new Error('App or profile home must be a physical directory');
+        }
+    });
+    return homes;
+}
+
+function exists(file) {
+    try { fs.lstatSync(file); return true; }
+    catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+}
+
+function transactionRoots(uid, directory, manifest) {
+    const publicHome = path.join(root, 'oap_' + uid);
+    const homes = manifest.homes || [publicHome];
+    if (!Array.isArray(homes) || homes[0] !== publicHome || new Set(homes).size !== homes.length ||
+        homes.slice(1).some(home => !new RegExp('^/var/opt/personal/[\\w.-]+/oap/oap_' + uid + '$').test(home) ||
+            path.normalize(home) !== home)) throw new Error('Invalid recovery paths');
+    return homes.map((home, index) => ({
+        home,
+        name: manifest.homes ? home.slice(1) : path.basename(home),
+        retired: path.join(path.dirname(home), '.' + directory + (index ? '-' + index : '') + '-retired')
+    }));
+}
+
 function finishTransaction(transaction, recovering) {
     const uid = transaction.uid;
     if (!Number.isSafeInteger(uid) || !new RegExp('^' + uid + '-[A-Za-z0-9]+$').test(transaction.directory)) {
         throw new Error('Invalid recovery transaction');
     }
-    const home = path.join(root, 'oap_' + uid);
-    const retired = path.join(root, '.' + transaction.directory + '-retired');
     const backup = path.join(storage, transaction.directory);
     const manifest = JSON.parse(fs.readFileSync(path.join(backup, 'manifest.json'), 'utf8'));
     const hash = digest(fs.readFileSync(path.join(backup, 'home.tgz')));
     if (manifest.uid !== uid || hash !== manifest.archiveSha256) throw new Error('Recovery archive verification failed');
 
-    checkReferences(uid, home);
-    checkReferences(uid, retired);
+    const roots = transactionRoots(uid, transaction.directory, manifest);
+    const owner = fs.lstatSync(path.join(root, 'oap_12201')).uid;
+    const original = new Map(manifest.rows.map(row => [row.name, row]));
     ensureUnclaimed(uid, manifest);
-    if (fs.existsSync(home)) {
-        if (!recovering || fs.existsSync(retired)) throw new Error('Original UID path is occupied');
+    let rows = [];
+    let toStage = [];
+    const anyRetired = roots.some(entry => exists(entry.retired));
+    roots.forEach(entry => {
+        checkReferences(uid, entry.home);
+        checkReferences(uid, entry.retired);
+        const live = exists(entry.home), staged = exists(entry.retired);
+        if (live && staged) throw new Error('Original UID path is occupied');
+        if (!live && !staged) return;
+        const location = live ? entry.home : entry.retired;
+        if (!fs.lstatSync(location).isDirectory() || fs.realpathSync(location) !== location) {
+            throw new Error('Recovery path changed');
+        }
+        const entries = snapshot(location, uid, owner, entry.name);
+        entries.forEach(row => {
+            const saved = original.get(row.name);
+            if (!saved || Object.keys(saved).some(key => !(staged && row.dir && key === 'mtime') && saved[key] !== row[key])) {
+                throw new Error('Files no longer match the recovery inventory');
+            }
+        });
+        if (live) {
+            const expected = manifest.rows.filter(row => row.name === entry.name || row.name.indexOf(entry.name + '/') === 0);
+            if (entries.length !== expected.length) throw new Error('Original home differs from its backup');
+            toStage.push(entry);
+        }
+        rows = rows.concat(entries.map(row => ({row,entry})));
+    });
+    if (recovering && !anyRetired && toStage.length) {
+        if (toStage.length !== roots.length) throw new Error('Recovery roots are incomplete');
         fs.unlinkSync(transactionFile);
         sync(storage);
         log('retry-original', { uid });
         return null;
     }
-    if (fs.existsSync(retired)) {
-        const owner = fs.lstatSync(path.join(root, 'oap_12201')).uid;
-        const original = new Map(manifest.rows.map(row => [row.name, row]));
-        const rows = snapshot(retired, uid, owner);
-        rows.forEach(row => {
-            row.name = path.basename(home) + row.name.slice(path.basename(retired).length);
-            const saved = original.get(row.name);
-            if (!saved || Object.keys(saved).some(key => !(row.dir && key === 'mtime') && saved[key] !== row[key])) {
-                throw new Error('Staged files no longer match the recovery inventory');
-            }
+    if (toStage.length) {
+        const held = quota(uid);
+        if (rows.length !== manifest.rows.length || JSON.stringify(held) !== JSON.stringify(manifest.quota)) {
+            throw new Error('Partially staged transaction changed');
+        }
+        toStage.forEach(entry => {
+            fs.renameSync(entry.home, entry.retired);
+            sync(path.dirname(entry.home));
         });
-        const owned = rows.filter(row => row.uid === uid).length;
+    }
+    if (rows.length) {
+        const owned = rows.filter(item => item.row.uid === uid).length;
         const current = quota(uid);
         const limits = [1, 2, 4, 5];
         if (current && (current[3] !== owned ||
@@ -242,12 +304,12 @@ function finishTransaction(transaction, recovering) {
                 throw new Error('Quota did not clear while staged files hold the UID');
             }
         }
-        rows.slice().reverse().forEach(row => {
-            const file = retired + row.name.slice(path.basename(home).length);
+        rows.reverse().forEach(({row,entry}) => {
+            const file = entry.retired + row.name.slice(entry.name.length);
             if (row.dir) fs.rmdirSync(file);
             else fs.unlinkSync(file);
         });
-        sync(root);
+        roots.forEach(entry => sync(path.dirname(entry.home)));
     }
     if (quota(uid)) throw new Error('UID still held after cleanup');
     const marker = path.join(backup, 'released');
@@ -261,20 +323,25 @@ function finishTransaction(transaction, recovering) {
 
 function reclaim(candidate, refreshPlan, activeUid) {
     const uid = candidate.uid;
-    const home = path.join(root, 'oap_' + uid);
+    const homes = cleanupRoots(uid);
     const held = quota(uid);
     const owner = fs.lstatSync(path.join(root, 'oap_12201')).uid;
-    checkReferences(uid, home);
-    const rows = snapshot(home, uid, owner);
-    if (!held || !held[3] || held[3] !== rows.filter(row => row.uid === uid).length) {
-        throw new Error('UID has ownership outside the public home or missing quota');
+    const scan = roots => roots.reduce((all, home) => {
+        checkReferences(uid, home);
+        return all.concat(snapshot(home, uid, owner, home.slice(1)));
+    }, []);
+    const rows = scan(homes);
+    if (rows.length > 2000 || rows.reduce((total,row) => total + row.size, 0) > maxBytes) {
+        throw new Error('Combined app and profile homes exceed backup budget');
     }
-
+    if (!held || !held[3] || held[3] !== rows.filter(row => row.uid === uid).length) {
+        throw new Error('UID ownership extends beyond the verified app and profile homes, or quota is missing');
+    }
     checkSpace();
     const backup = fs.mkdtempSync(path.join(storage, uid + '-'));
     const archive = path.join(backup, 'home.tgz');
     command('tar', ['-czf', archive, '--format', 'pax', '--acls', '--xattrs', '--fflags',
-        '-C', root, path.basename(home)]);
+        '-C', '/'].concat(homes.map(home => home.slice(1))));
     const names = command('tar', ['-tzf', archive], { encoding: 'utf8' }).trim().split('\n')
         .map(name => name.replace(/\/$/, '')).sort();
     if (JSON.stringify(names) !== JSON.stringify(rows.map(row => row.name).sort())) throw new Error('Archive entries differ');
@@ -293,60 +360,59 @@ function reclaim(candidate, refreshPlan, activeUid) {
         }
     }
     fs.writeFileSync(path.join(backup, 'manifest.json'), JSON.stringify({
-        uid, name: candidate.name, activeUid, mtime: candidate.mtime, quota: held, archiveSha256: digest(fs.readFileSync(archive)), rows
+        uid, name: candidate.name, activeUid, homes, mtime: candidate.mtime, quota: held, archiveSha256: digest(fs.readFileSync(archive)), rows
     }), { mode: 0o600 });
     sync(archive);
     sync(path.join(backup, 'manifest.json'));
     sync(backup);
     sync(storage);
 
-    checkReferences(uid, home);
-    if (!refreshPlan() || JSON.stringify(rows) !== JSON.stringify(snapshot(home, uid, owner)) ||
+    if (!refreshPlan() || JSON.stringify(homes) !== JSON.stringify(cleanupRoots(uid)) ||
+        JSON.stringify(rows) !== JSON.stringify(scan(homes)) ||
         JSON.stringify(held) !== JSON.stringify(quota(uid))) throw new Error('Candidate changed');
 
     const transaction = { uid, directory: path.basename(backup) };
     writeRecord(transactionFile, transaction);
     log('staging', { uid, app: candidate.name });
-    fs.renameSync(home, path.join(root, '.' + transaction.directory + '-retired'));
-    sync(root);
     return finishTransaction(transaction, false);
 }
 
 function execute(plans, getPlans) {
-    process.umask(0o077);
-    if (!fs.existsSync(storage)) fs.mkdirSync(storage, 0o700);
     const results = [];
     if (fs.existsSync(transactionFile)) {
         const recovered = finishTransaction(JSON.parse(fs.readFileSync(transactionFile, 'utf8')), true);
         if (recovered) results.push(recovered);
     }
-    const prior = fs.readdirSync(storage).filter(name => /^\d+-/.test(name));
-    if (prior.length >= 100) throw new Error('Backup retention cap reached');
     if (fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) {
         throw new Error('Interrupted cleanup requires inspection');
     }
     const pendingFile = path.join(storage, 'pending.json');
-    let pending = [];
-    if (fs.existsSync(pendingFile)) pending = JSON.parse(fs.readFileSync(pendingFile, 'utf8'));
+    let pending = fs.existsSync(pendingFile) ? JSON.parse(fs.readFileSync(pendingFile, 'utf8')) : [];
     plans.forEach(plan => {
-        pending = pending.filter(batch => batch.name !== plan.name);
-        pending.push(plan);
+        const previous = pending.find(batch => batch.name === plan.name);
+        if (!previous || previous.activeUid !== plan.activeUid || previous.keep.uid !== plan.keep.uid) {
+            pending = pending.filter(batch => batch.name !== plan.name);
+            pending.push(plan);
+        }
     });
-    const stagingFile = path.join(storage, 'pending.tmp');
-    if (fs.existsSync(stagingFile)) fs.unlinkSync(stagingFile);
-    fs.writeFileSync(stagingFile, JSON.stringify(pending), { flag: 'wx', mode: 0o600 });
-    sync(stagingFile);
-    fs.renameSync(stagingFile, pendingFile);
-    sync(storage);
+    writeRecord(pendingFile, pending);
     const deadline = Date.now() + 45000;
-    for (const plan of pending) {
-        for (const candidate of plan.review) {
-            if (Date.now() >= deadline || prior.length + results.length >= 100) return results;
-            const stillEligible = () => getPlans().some(latest =>
-                latest.name === plan.name && latest.activeUid === plan.activeUid &&
-                latest.keep.uid === plan.keep.uid && latest.review.some(row =>
-                    row.uid === candidate.uid && row.mtime === candidate.mtime && row.version === candidate.version));
-            if (!stillEligible()) continue;
+    let attempted = 0;
+    while (pending.length) {
+        const backlog = pending.reduce((total, batch) => total + batch.review.length, 0);
+        const limit = Date.now() >= deadline ? 'time-budget' :
+            fs.readdirSync(storage).filter(name => /^\d+-/.test(name)).length >= 100 ? 'backup-cap' : null;
+        if (limit) {
+            log('deferred', { reason: limit, attempted, backlog });
+            break;
+        }
+        const plan = pending[0], candidate = plan.review[0];
+        const stillEligible = () => getPlans().some(latest =>
+            latest.name === plan.name && latest.activeUid === plan.activeUid &&
+            latest.keep.uid === plan.keep.uid && latest.review.some(row =>
+                row.uid === candidate.uid && row.mtime === candidate.mtime && row.version === candidate.version));
+        if (stillEligible()) {
+            attempted++;
             try {
                 results.push(reclaim(candidate, stillEligible, plan.activeUid));
             } catch (error) {
@@ -357,6 +423,9 @@ function execute(plans, getPlans) {
                 console.error('Skipped UID ' + candidate.uid + ': ' + error.message);
             }
         }
+        plan.review.shift();
+        if (!plan.review.length) pending.shift();
+        writeRecord(pendingFile, pending);
     }
     return results;
 }
