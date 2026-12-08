@@ -166,6 +166,12 @@ The file-content limit is now 192 MiB per UID across all its archived paths. The
 
 All 23 packaged Docker scenarios passed, including a 110 MiB home, a home over the limit, and insufficient disk space.
 
+### What to collect when a home is skipped
+
+For a size-related skip, share the candidate UID and the complete redacted `skipped` line from `cleanup.jsonl`. A line that says “at least” reports the amount measured before the limit stopped the scan. The limit applies to file contents before compression. An insufficient-space line reports the measured source size, required space, and available space. Please also include the run summary from `uid-report.json`.
+
+For an unexpected UID 12000 owner, share the redacted `ownership-diagnostic` entry or use the read-only `--inspect-owner <UID>` command while the MGU is running. An incomplete scan leaves ownership and reference questions open. For paths such as `share/downloads/[object Promise]`, a redacted directory listing can confirm the exact filename.
+
 ### Live verification
 
 | Check | Status |
