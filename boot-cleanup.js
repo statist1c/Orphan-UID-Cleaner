@@ -8,14 +8,23 @@ const { execFileSync } = require('child_process');
 const storage = '/var/opt/orphan-uid-cleaner/recovery';
 const root = '/var/opt/public/oap';
 const quotaPath = '/var/opt';
-const maxBytes = 96 * 1024 * 1024;
+const maxBytes = 192 * 1024 * 1024;
+const maxEntries = 2000;
+const reserveBytes = 64 * 1024 * 1024;
 
 function command(file, args, options) {
-    return execFileSync(file, args, Object.assign({ timeout: 15000, maxBuffer: maxBytes }, options));
+    return execFileSync(file, args, Object.assign({ timeout: 15000, maxBuffer: 8 * 1024 * 1024 }, options));
 }
 
-function digest(data) {
-    return crypto.createHash('sha256').update(data).digest('hex');
+function digestFile(file) {
+    const hash = crypto.createHash('sha256');
+    const buffer = Buffer.alloc(256 * 1024);
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try {
+        let bytes;
+        while ((bytes = fs.readSync(fd, buffer, 0, buffer.length, null)) !== 0) hash.update(buffer.slice(0,bytes));
+        return hash.digest('hex');
+    } finally { fs.closeSync(fd); }
 }
 
 function sync(file) {
@@ -187,13 +196,13 @@ function snapshot(home, uid, owner, archiveName) {
         }
         if (stat.isFile()) {
             bytes += stat.size;
-            if (bytes > maxBytes) throw new Error('Home exceeds per-boot backup budget');
+            if (bytes > maxBytes) throw new Error('Home exceeds backup size limit: at least ' + bytes + ' bytes, limit ' + maxBytes + ' bytes');
         }
         rows.push({ name: (archiveName || path.basename(home)) + file.slice(home.length), uid: stat.uid, gid: stat.gid,
             mode: stat.mode, inode: stat.ino, mtime: stat.mtime.getTime(), dir: stat.isDirectory(),
             link, size: stat.isFile() ? stat.size : 0,
-            sha256: stat.isFile() ? digest(fs.readFileSync(file)) : null });
-        if (rows.length > 2000) throw new Error('Home exceeds entry budget');
+            sha256: stat.isFile() ? digestFile(file) : null });
+        if (rows.length > maxEntries) throw new Error('Home exceeds backup entry limit: at least ' + rows.length + ' entries, limit ' + maxEntries);
         if (stat.isDirectory()) fs.readdirSync(file).sort().forEach(name => walk(path.join(file, name)));
     }
     walk(home);
@@ -223,7 +232,7 @@ function prune(app) {
     });
     if (backups.length < 2) return;
     const keep = retainNewest(backups);
-    if (digest(fs.readFileSync(path.join(keep.directory, 'home.tgz'))) !== keep.sha256) {
+    if (digestFile(path.join(keep.directory, 'home.tgz')) !== keep.sha256) {
         throw new Error('Retained backup failed checksum verification');
     }
     backups.filter(backup => backup !== keep).forEach(backup => {
@@ -272,13 +281,15 @@ function writeRecord(file, value) {
     sync(path.dirname(file));
 }
 
-function checkSpace() {
+function checkSpace(bytes, entries) {
+    const required = 2 * bytes + entries * 8192 + reserveBytes;
     const lines = command('df', ['-Pk', storage], { encoding: 'utf8' }).trim().split('\n');
     const columns = lines[lines.length - 1].trim().split(/\s+/);
     const available = Number(columns[3]);
     if (lines.length < 2 || !/^\d+$/.test(columns[3] || '') ||
-        available < (2 * maxBytes + 64 * 1024 * 1024) / 1024) {
-        throw new Error('Insufficient verified free space for archive, verification and 64 MiB reserve');
+        available * 1024 < required) {
+        throw new Error('Insufficient verified free space: source=' + bytes + ' bytes, entries=' + entries +
+            ', required=' + required + ' bytes, available=' + (Number.isFinite(available) ? available * 1024 : 'unknown'));
     }
 }
 
@@ -384,7 +395,7 @@ function finishTransaction(transaction, recovering) {
     }
     const backup = path.join(storage, transaction.directory);
     const manifest = JSON.parse(fs.readFileSync(path.join(backup, 'manifest.json'), 'utf8'));
-    const hash = digest(fs.readFileSync(path.join(backup, 'home.tgz')));
+    const hash = digestFile(path.join(backup, 'home.tgz'));
     if (manifest.uid !== uid || hash !== manifest.archiveSha256) throw new Error('Recovery archive verification failed');
 
     const roots = transactionRoots(uid, transaction.directory, manifest);
@@ -489,7 +500,7 @@ function verifyArchive(archive, backup, rows) {
             const stat = fs.lstatSync(file);
             const matches = row.dir ? stat.isDirectory() : row.link !== null ?
                 stat.isSymbolicLink() && fs.readlinkSync(file) === row.link :
-                stat.isFile() && stat.size === row.size && digest(fs.readFileSync(file)) === row.sha256;
+                stat.isFile() && stat.size === row.size && digestFile(file) === row.sha256;
             if (!matches) throw new Error('Archive data differs at ' + row.name);
         }
     } finally { remove(verification); }
@@ -518,8 +529,10 @@ function reclaim(candidate, refreshPlan, activeUid, timing) {
         homes = homes.concat(findCompanions(uid));
         rows = scan(homes);
     }
-    if (rows.length > 2000 || rows.reduce((total,row) => total + row.size, 0) > maxBytes) {
-        throw new Error('Combined app and profile homes exceed backup budget');
+    const bytes = rows.reduce((total,row) => total + row.size, 0);
+    if (rows.length > maxEntries || bytes > maxBytes) {
+        throw new Error('Combined backup exceeds budget: ' + bytes + ' bytes, ' + rows.length +
+            ' entries; limits ' + maxBytes + ' bytes, ' + maxEntries + ' entries');
     }
     const owned = rows.filter(row => row.uid === uid).length;
     if (!held[3] || held[3] !== owned) {
@@ -527,7 +540,8 @@ function reclaim(candidate, refreshPlan, activeUid, timing) {
             ', archived=' + owned + ', homes=' + homes.length);
     }
     mark('ownershipMs');
-    checkSpace();
+    checkSpace(bytes, rows.length);
+    log('backup-size', {uid, app:candidate.name, bytes, entries:rows.length});
     const backup = fs.mkdtempSync(path.join(storage, uid + '-'));
     const archive = path.join(backup, 'home.tgz');
     command('tar', ['-czf', archive, '--format', 'pax', '--acls', '--xattrs', '--fflags',
@@ -535,7 +549,7 @@ function reclaim(candidate, refreshPlan, activeUid, timing) {
     verifyArchive(archive, backup, rows);
     mark('backupMs');
     fs.writeFileSync(path.join(backup, 'manifest.json'), JSON.stringify({
-        uid, name: candidate.name, activeUid, homes, mtime: candidate.mtime, quota: held, archiveSha256: digest(fs.readFileSync(archive)), rows
+        uid, name: candidate.name, activeUid, homes, mtime: candidate.mtime, quota: held, archiveSha256: digestFile(archive), rows
     }), { mode: 0o600 });
     sync(archive);
     sync(path.join(backup, 'manifest.json'));

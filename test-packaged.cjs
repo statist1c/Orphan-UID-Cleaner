@@ -53,9 +53,9 @@ if (mode === 'cross' || mode === 'cross-live') {
     fs.chownSync(file,12209,12209);
     fs.utimesSync(home(12204),12204,12204);
 }
-if (mode === 'large') {
+if (mode === 'large' || mode === 'oversize') {
     const data=Buffer.alloc(10*1024*1024,65);
-    for(let n=0;n<7;n++) fs.writeFileSync(home(12204)+'/source/Function Test '+n+'.json', data);
+    for(let n=0;n<(mode==='oversize'?20:11);n++) fs.writeFileSync(home(12204)+'/source/Function Test '+n+'.json', data);
     fs.utimesSync(home(12204),12204,12204);
 }
 if(mode==='owner-diagnostic') {
@@ -226,7 +226,7 @@ if(['interrupt','reassigned','partial','profile-interrupt','companion-interrupt'
 
 } else {
     const result=worker.run(cleanupPlans(inventory()),plans).map(row=>row.uid);
-    const expected=['success','profiles','cross','large','companion'].includes(mode)?[12204,12205,12206,12207]:['outside','cross-live','owner-diagnostic','companion-live'].includes(mode)?[12205,12206,12207]:mode==='budget'?result:[];
+    const expected=['success','profiles','cross','large','companion'].includes(mode)?[12204,12205,12206,12207]:['outside','cross-live','owner-diagnostic','companion-live','oversize'].includes(mode)?[12205,12206,12207]:mode==='budget'?result:[];
     assert.deepStrictEqual(result,expected);
     assert.deepStrictEqual(events,expected);
     if(mode==='budget') {
@@ -248,6 +248,11 @@ if(['interrupt','reassigned','partial','profile-interrupt','companion-interrupt'
     assert.equal(liveCheck.diagnostics[0].ownerUid,12000);
     assert.equal(liveCheck.diagnostics[0].relative,'share/countlyFiles/events.json');
     assert(fs.existsSync(home(blocked)));
+    }
+    if(mode==='large' || mode==='oversize') {
+        const log=fs.readFileSync(storage+'/cleanup.jsonl','utf8');
+        assert(log.includes(mode==='large' ? '"bytes":115343' : 'Home exceeds backup size limit: at least'));
+        assert.equal(fs.existsSync(home(blocked)),mode==='oversize');
     }
     if(mode==='lowspace') {
         assert(!fs.readdirSync(storage).some(n=>/^\d+-/.test(n)));
