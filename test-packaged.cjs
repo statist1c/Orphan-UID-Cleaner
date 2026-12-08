@@ -11,6 +11,8 @@ const state = new Map();
 const newest = 12208;
 const blocked = 12204;
 const events = [];
+const companion = ['companion','companion-live','companion-interrupt'].includes(mode);
+const appName = companion ? 'trigger_service' : 'x_call';
 const home = uid => root+'/oap_'+uid;
 const profile = '/var/opt/personal/test/oap';
 const profileHome = uid => profile+'/oap_'+uid;
@@ -18,11 +20,11 @@ const hasProfile = ['profiles','profile-interrupt'].includes(mode);
 const create = p => fs.mkdirSync(p,{recursive:true});
 create(manager+'/data/apps');create(manager+'/security');create(base);create(path.dirname(storage));
 fs.writeFileSync(manager+'/security/uids.txt','');
-fs.writeFileSync(manager+'/data/apps/x_call.json', '{"userId":12203}');
+fs.writeFileSync(manager+'/data/apps/'+appName+'.json', '{"userId":12203}');
 fs.writeFileSync(base+'/base.json','{"usableUidsAndGids":{"min":12203,"max":12450}}');
 for (let uid=12203;uid<=newest;uid++) {
     create(home(uid)+'/source');
-    fs.writeFileSync(home(uid)+'/source/package.json', '{"name":"x_call","version":"1"}');
+    fs.writeFileSync(home(uid)+'/source/package.json', JSON.stringify({name:appName,version:'1'}));
     fs.chownSync(home(uid)+'/source/package.json',uid,uid);
     fs.symlinkSync('/usr/lib/certmgr.node', home(uid)+'/source/certmgr.node');
     fs.utimesSync(home(uid),uid,uid);
@@ -64,6 +66,20 @@ if(mode==='owner-diagnostic') {
     fs.chownSync(file,12000,12000);
     fs.utimesSync(home(blocked),blocked,blocked);
 }
+const companionFile = home(12209)+'/share/trigger_service/persist_cbsTrigger.json';
+if (companion) {
+    for (const uid of [12209,12210]) {
+        create(home(uid)+'/source');
+        fs.writeFileSync(home(uid)+'/source/package.json','{"name":"ts_servicecall","version":"1"}');
+        state.set(uid,[4,100,100,1,0,0]);
+    }
+    fs.writeFileSync(manager+'/data/apps/ts_servicecall.json','{"userId":12210}');
+    if (mode==='companion-live') fs.writeFileSync(manager+'/data/apps/other.json','{"userId":12209}');
+    create(path.dirname(companionFile));
+    fs.writeFileSync(companionFile,'{}');
+    fs.chownSync(companionFile,12204,12204);
+    state.get(12204)[3]++;
+}
 const defaultNow=Date.now;
 if(mode==='budget') {
     let calls=0;
@@ -83,9 +99,9 @@ cp.execFileSync = (file,args,options) => {
         assert(fs.readdirSync(root).some(n=>n.startsWith('.'+uid+'-')));
         const backup=fs.readdirSync(storage).find(n=>n.startsWith(uid+'-'));
         assert(fs.existsSync(path.join(storage,backup,'manifest.json')));
-        if(inject && ['interrupt','reassigned','partial','profile-interrupt'].includes(mode)) throw Error('Injected quota failure after staging');
+        if(inject && ['interrupt','reassigned','partial','profile-interrupt','companion-interrupt'].includes(mode)) throw Error('Injected quota failure after staging');
         events.push(uid);
-        state.set(uid,[4,0,0,hasProfile?2:1,0,0]);
+        state.set(uid,[4,0,0,hasProfile || (companion && uid===12204) ? 2 : 1,0,0]);
         return Buffer.alloc(0);
     }
     if(file==='tar') {
@@ -102,8 +118,8 @@ const source='/tmp/package/files';
 const {cleanupPlans}=require(source+'/cleaner');
 const worker=require(source+'/boot-cleanup');
 function inventory() {
-    return { registry:new Map([['x_call',12203]]), rows:Array.from(state).filter(([uid])=>uid<=newest&&fs.existsSync(home(uid))).map(([uid])=>({
-        uid,name:'x_call',native:true,registered:uid===12203,held:true,version:'1',mtime:fs.statSync(home(uid)).mtime.getTime()
+    return { registry:new Map([[appName,12203]]), rows:Array.from(state).filter(([uid])=>uid<=newest&&fs.existsSync(home(uid))).map(([uid])=>({
+        uid,name:appName,native:true,registered:uid===12203,held:true,version:'1',mtime:fs.statSync(home(uid)).mtime.getTime()
     })) };
 }
 const plans=()=>cleanupPlans(inventory(),2);
@@ -185,7 +201,7 @@ if(mode==='logs') {
     console.log('PASS logs');
     process.exit(0);
 }
-if(['interrupt','reassigned','partial','profile-interrupt'].includes(mode)) {
+if(['interrupt','reassigned','partial','profile-interrupt','companion-interrupt'].includes(mode)) {
     assert.throws(()=>worker.run(cleanupPlans(inventory()),plans),/Injected quota failure/);
 
     const dir=fs.readdirSync(storage).find(n=>n.startsWith(blocked+'-'));
@@ -210,7 +226,7 @@ if(['interrupt','reassigned','partial','profile-interrupt'].includes(mode)) {
 
 } else {
     const result=worker.run(cleanupPlans(inventory()),plans).map(row=>row.uid);
-    const expected=['success','profiles','cross','large'].includes(mode)?[12204,12205,12206,12207]:['outside','cross-live','owner-diagnostic'].includes(mode)?[12205,12206,12207]:mode==='budget'?result:[];
+    const expected=['success','profiles','cross','large','companion'].includes(mode)?[12204,12205,12206,12207]:['outside','cross-live','owner-diagnostic','companion-live'].includes(mode)?[12205,12206,12207]:mode==='budget'?result:[];
     assert.deepStrictEqual(result,expected);
     assert.deepStrictEqual(events,expected);
     if(mode==='budget') {
@@ -245,6 +261,11 @@ if(['interrupt','reassigned','partial','profile-interrupt'].includes(mode)) {
 }
 assert(fs.existsSync(home(12203)));
 assert(fs.existsSync(home(newest)));
+if (companion) {
+    assert(fs.existsSync(home(12209)+'/source/package.json'));
+    assert.equal(fs.existsSync(companionFile),mode==='companion-live');
+    assert(!events.includes(12209));
+}
 if(mode==='cross'||mode==='cross-live') {assert(fs.existsSync(home(12209)));assert(!events.includes(12209));}
 if(hasProfile) {
     assert(fs.existsSync(profileHome(newest)));

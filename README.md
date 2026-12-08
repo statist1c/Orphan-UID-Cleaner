@@ -24,7 +24,7 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.4.0** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.4.1** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
@@ -153,6 +153,12 @@ Reference checks now scan processes once for all relevant paths in a candidate a
 The UID report shows ready and deferred queue counts per app. Ready means the candidate is queued for an attempt. Each attempt still has to pass the cleanup checks. The report includes the registered counterpart's UID and version, and the package version for each held home when readable. It carries forward a skip reason when the home still matches the previous report by app name, UID, version and modification time.
 
 The `run` summary in `uid-report.json` and the summary in the final log event show elapsed time, stop reason, attempts, releases and average phase times for successfully timed releases. All 19 packaged Docker scenarios passed, including reason retention, version reporting, and run averages.
+
+### Trigger companion recovery in 0.4.1
+
+During the owner's 46-UID manual cleanup, five trigger UIDs required a second pass. Their quota also covered known trigger state files in retired Battery Guard and Service Call homes. The worker now looks for those two filenames when a trigger candidate has unaccounted-for inodes. It verifies that the host home is unregistered, checks live references, archives the individual files with the candidate's homes, and requires the complete quota inode count to match before staging. The rest of the host home stays in place. The same checks apply during interrupted-run recovery.
+
+All 22 packaged Docker scenarios passed, including companion recovery, interrupted cleanup and refusal when the host home is registered. Automatic companion handling still needs an on-car test.
 
 ### Live verification
 

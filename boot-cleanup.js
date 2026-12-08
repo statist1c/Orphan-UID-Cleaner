@@ -318,14 +318,60 @@ function exists(file) {
     catch (error) { if (error.code === 'ENOENT') return false; throw error; }
 }
 
+const companionNames = ['persist_privacySettingsTrigger.json', 'persist_cbsTrigger.json'];
+const companionPattern = /^\/var\/opt\/public\/oap\/oap_(\d+)\/share\/trigger_service\/persist_(?:privacySettings|cbs)Trigger\.json$/;
+
+function companionParent(file, uid) {
+    const match = companionPattern.exec(file);
+    if (!match || Number(match[1]) === uid) throw new Error('Invalid trigger companion path');
+    return path.join(root, 'oap_' + match[1]);
+}
+
+function verifyCompanion(file, location, uid) {
+    const parent = companionParent(file, uid);
+    const parentUid = Number(path.basename(parent).slice(4));
+    const packageFile = path.join(parent, 'source/package.json');
+    if (fs.realpathSync(packageFile) !== packageFile || !quota(parentUid)) {
+        throw new Error('Trigger companion host is not a quota-held public home');
+    }
+    const pkg = JSON.parse(fs.readFileSync(packageFile,'utf8'));
+    if (!['ts_battery_guard','ts_servicecall'].includes(pkg.name) || pkg.mguLocalOnly === true) {
+        throw new Error('Unexpected trigger companion host app');
+    }
+    const registry = path.join(root, 'oap_12201/data/apps', pkg.name + '.json');
+    const activeUid = Number(JSON.parse(fs.readFileSync(registry,'utf8')).userId);
+    ensureUnclaimed(parentUid, {name:pkg.name,activeUid});
+    checkReferences(parentUid, parent);
+    const stat = fs.lstatSync(location);
+    if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1 || fs.realpathSync(location) !== location) {
+        throw new Error('Trigger companion owner or path changed');
+    }
+}
+
+function findCompanions(uid) {
+    const files = [];
+    fs.readdirSync(root).sort().filter(name => /^oap_\d+$/.test(name) && name !== 'oap_' + uid)
+        .forEach(name => companionNames.forEach(basename => {
+            const file = path.join(root,name,'share/trigger_service',basename);
+            if (exists(file) && fs.lstatSync(file).uid === uid) {
+                verifyCompanion(file,file,uid);
+                files.push(file);
+            }
+        }));
+    return files;
+}
+
 function transactionRoots(uid, directory, manifest) {
     const publicHome = path.join(root, 'oap_' + uid);
     const homes = manifest.homes || [publicHome];
     if (!Array.isArray(homes) || homes[0] !== publicHome || new Set(homes).size !== homes.length ||
-        homes.slice(1).some(home => !new RegExp('^/var/opt/personal/[\\w.-]+/oap/oap_' + uid + '$').test(home) ||
-            path.normalize(home) !== home)) throw new Error('Invalid recovery paths');
+        homes.slice(1).some(home => (
+            !new RegExp('^/var/opt/personal/[\\w.-]+/oap/oap_' + uid + '$').test(home) &&
+            !(manifest.name === 'trigger_service' && companionPattern.test(home))
+        ) || path.normalize(home) !== home)) throw new Error('Invalid recovery paths');
     return homes.map((home, index) => ({
         home,
+        companion: companionPattern.test(home),
         name: manifest.homes ? home.slice(1) : path.basename(home),
         retired: path.join(path.dirname(home), '.' + directory + (index ? '-' + index : '') + '-retired')
     }));
@@ -354,7 +400,8 @@ function finishTransaction(transaction, recovering) {
         if (live && staged) throw new Error('Original UID path is occupied');
         if (!live && !staged) return;
         const location = live ? entry.home : entry.retired;
-        if (!fs.lstatSync(location).isDirectory() || fs.realpathSync(location) !== location) {
+        if (entry.companion) verifyCompanion(entry.home,location,uid);
+        else if (!fs.lstatSync(location).isDirectory() || fs.realpathSync(location) !== location) {
             throw new Error('Recovery path changed');
         }
         const entries = snapshot(location, uid, owner, entry.name);
@@ -456,7 +503,7 @@ function reclaim(candidate, refreshPlan, activeUid, timing) {
         split = process.hrtime();
     };
     const uid = candidate.uid;
-    const homes = cleanupRoots(uid);
+    let homes = cleanupRoots(uid);
     const held = quota(uid);
     if (!held) throw new Error('UID quota row is missing');
     const owner = fs.lstatSync(path.join(root, 'oap_12201')).uid;
@@ -464,7 +511,13 @@ function reclaim(candidate, refreshPlan, activeUid, timing) {
         checkReferences(uid, roots);
         return roots.reduce((all, home) => all.concat(snapshot(home, uid, owner, home.slice(1))), []);
     };
-    const rows = scan(homes);
+    let rows = scan(homes);
+    const includeCompanions = candidate.name === 'trigger_service' &&
+        held[3] > rows.filter(row => row.uid === uid).length;
+    if (includeCompanions) {
+        homes = homes.concat(findCompanions(uid));
+        rows = scan(homes);
+    }
     if (rows.length > 2000 || rows.reduce((total,row) => total + row.size, 0) > maxBytes) {
         throw new Error('Combined app and profile homes exceed backup budget');
     }
@@ -489,7 +542,7 @@ function reclaim(candidate, refreshPlan, activeUid, timing) {
     sync(backup);
     sync(storage);
 
-    if (!refreshPlan() || JSON.stringify(homes) !== JSON.stringify(cleanupRoots(uid)) ||
+    if (!refreshPlan() || JSON.stringify(homes) !== JSON.stringify(cleanupRoots(uid).concat(includeCompanions ? findCompanions(uid) : [])) ||
         JSON.stringify(rows) !== JSON.stringify(scan(homes)) ||
         JSON.stringify(held) !== JSON.stringify(quota(uid))) throw new Error('Candidate changed');
 
