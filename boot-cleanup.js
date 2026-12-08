@@ -32,8 +32,8 @@ function sync(file) {
     try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
-function quota(uid) {
-    const output = command('/usr/sbin/repquota', [quotaPath], { encoding: 'utf8' });
+function quota(uid, timeout) {
+    const output = command('/usr/sbin/repquota', [quotaPath], Object.assign({encoding:'utf8'}, timeout ? {timeout} : {}));
     const row = output.split('\n').find(line => new RegExp('^\\s*#' + uid + '\\s').test(line));
     if (!row) return null;
     const columns = row.trim().split(/\s+/).slice(2, 8).map(Number);
@@ -114,24 +114,43 @@ function diagnoseOwner(uid, details) {
     report.ownerProcesses = [];
     report.references = [];
     report.incomplete = false;
+    report.incompleteReasons = [];
+    const incomplete = (check, error) => {
+        report.incomplete = true;
+        const reason = error ? check + ': ' + (error.code || error.name) : check;
+        if (!report.incompleteReasons.includes(reason)) report.incompleteReasons.push(reason);
+    };
+    report.quota = {state:'unavailable'};
+    try {
+        const current = fs.lstatSync(file);
+        if (current.dev !== dev || current.ino !== inode || current.uid !== report.ownerUid) {
+            incomplete('file-identity-changed');
+        } else if (current.dev !== fs.statSync(quotaPath).dev) {
+            report.quota.state = 'different-filesystem';
+            incomplete('quota-filesystem-mismatch');
+        } else {
+            const row = quota(report.ownerUid, 1000);
+            report.quota = {state:row ? 'row-present' : 'row-missing', row};
+        }
+    } catch (error) { incomplete('file-or-quota', error); }
     try {
         fs.readFileSync('/etc/passwd','utf8').split('\n').forEach(line => {
             const fields = line.split(':');
             if (Number(fields[2]) === report.ownerUid && fields[0]) report.account = fields[0];
         });
-    } catch (error) { report.incomplete = true; }
+    } catch (error) { incomplete('passwd', error); }
     try {
         const directory = path.join(root,'oap_12201/data/apps');
         fs.readdirSync(directory).filter(name => name.endsWith('.json')).forEach(name => {
             const info = JSON.parse(fs.readFileSync(path.join(directory,name),'utf8'));
             if (Number(info.userId) === report.ownerUid) report.registryApps.push(name.slice(0,-5));
         });
-    } catch (error) { report.incomplete = true; }
+    } catch (error) { incomplete('registry', error); }
     const deadline = Date.now() + 1000;
     let checked = 0;
     try {
         for (const pid of fs.readdirSync('/proc').filter(name => /^\d+$/.test(name))) {
-            if (Date.now() >= deadline || checked >= 3000) { report.incomplete = true; break; }
+            if (Date.now() >= deadline || checked >= 3000) { incomplete('process-scan-budget'); break; }
             const proc = '/proc/' + pid;
             try {
                 const status = fs.readFileSync(proc+'/status','utf8');
@@ -142,7 +161,7 @@ function diagnoseOwner(uid, details) {
                 }
                 const fds = fs.readdirSync(proc+'/fd');
                 for (const fd of fds) {
-                    if (Date.now() >= deadline || checked++ >= 3000) { report.incomplete = true; break; }
+                    if (Date.now() >= deadline || checked++ >= 3000) { incomplete('process-scan-budget'); break; }
                     try {
                         const candidate = fs.statSync(proc+'/fd/'+fd);
                         if (candidate.dev === dev && candidate.ino === inode && report.references.length < 20) {
@@ -150,7 +169,7 @@ function diagnoseOwner(uid, details) {
                             break;
                         }
                     } catch (error) {
-                        if (error.code !== 'ENOENT' && error.code !== 'ESRCH') report.incomplete = true;
+                        if (error.code !== 'ENOENT' && error.code !== 'ESRCH') incomplete('process-fd', error);
                     }
                 }
                 if (fs.readFileSync(proc+'/maps','utf8').split('\n').some(line => line.endsWith(' '+file) ||
@@ -158,10 +177,10 @@ function diagnoseOwner(uid, details) {
                     report.references.push({pid:Number(pid),name,kind:'mapped'});
                 }
             } catch (error) {
-                if (error.code !== 'ENOENT' && error.code !== 'ESRCH') report.incomplete = true;
+                if (error.code !== 'ENOENT' && error.code !== 'ESRCH') incomplete('process-details', error);
             }
         }
-    } catch (error) { report.incomplete = true; }
+    } catch (error) { incomplete('process-list', error); }
     return report;
 }
 
@@ -633,9 +652,10 @@ function execute(plans, getPlans, results, skips, summary) {
                 log('skipped', { uid: candidate.uid, reason: error.message });
                 if (error.ownerDetails) log('ownership-diagnostic', diagnoseOwner(candidate.uid, error.ownerDetails));
                 console.error('Skipped UID ' + candidate.uid + ': ' + error.message);
-                if (/UID quota (ownership mismatch|row is missing)|Insufficient verified free space/.test(error.message)) {
+                if (error.ownerDetails || /UID quota (ownership mismatch|row is missing)|Insufficient verified free space/.test(error.message)) {
                     candidate.deferred = true;
                     candidate.deferReason = error.message;
+                    candidate.retryOwnership = Boolean(error.ownerDetails);
                     retry.add(candidate.uid);
                     writeRecord(pendingFile, pending);
                     continue;
@@ -703,7 +723,7 @@ function run(plans, getPlans, report) {
     }
 }
 
-function inspectUnexpectedOwners(uid) {
+function inspectUnexpectedOwners(uid, maxDiagnostics = 5) {
     const homes = cleanupRoots(uid);
     const owner = fs.lstatSync(path.join(root, 'oap_12201')).uid;
     const diagnostics = [];
@@ -715,7 +735,7 @@ function inspectUnexpectedOwners(uid) {
         if (stat.dev !== dev) { truncated = true; return; }
         if (stat.uid !== uid && stat.uid !== owner) {
             diagnostics.push(diagnoseOwner(uid, unexpectedOwner(file, file.slice(home.length + 1) || '.', stat).ownerDetails));
-            if (diagnostics.length >= 5) { truncated = true; return; }
+            if (diagnostics.length >= maxDiagnostics) { truncated = true; return; }
         }
         if (stat.isDirectory()) {
             for (const name of fs.readdirSync(file)) {
@@ -728,4 +748,22 @@ function inspectUnexpectedOwners(uid) {
     return {uid, homes:homes.length, visited, truncated, diagnostics};
 }
 
-module.exports = { run, retainNewest, inspectUnexpectedOwners };
+function retryOwnershipDiagnostics(isHeld) {
+    if (!fs.existsSync(pendingFile)) return [];
+    const pending = JSON.parse(fs.readFileSync(pendingFile, 'utf8'));
+    const reports = [];
+    for (const batch of pending) {
+        for (const row of batch.review) {
+            if (!row.retryOwnership || !isHeld(row.uid)) continue;
+            try {
+                reports.push(inspectUnexpectedOwners(row.uid, 1));
+            } catch (error) {
+                reports.push({uid:row.uid, incomplete:true, reason:error.code || error.name});
+            }
+            if (reports.length >= 3) return reports;
+        }
+    }
+    return reports;
+}
+
+module.exports = { run, retainNewest, inspectUnexpectedOwners, retryOwnershipDiagnostics };

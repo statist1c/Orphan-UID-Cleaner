@@ -132,6 +132,12 @@ All 17 packaged Docker scenarios passed, including grouped UID reports, report r
 
 When an attempted candidate contains a file owned by an unexpected UID, the cleaner records an `ownership-diagnostic` entry in `cleanup.jsonl`. It includes the owner UID and GID, relative path, file type and link count, local account and app registry matches, and process ownership and open or mapped references visible during the bounded scan. An empty reference list is only an observation made at cleanup time. The candidate stays protected while the owner is unexplained.
 
+The diagnostic reports whether quota lookup found an owner row on the file's filesystem and names any checks that could not finish. The running service repeats up to three pending ownership checks per start, after 60 seconds, and writes `ownership-diagnostic-retry` entries to its systemd journal. The retry checks at most one unexpected owner per candidate and reports when the walk was truncated. Only the early boot worker can release a UID, after rerunning all cleanup and backup checks.
+
+```sh
+journalctl -u orphan-uid-cleaner.service -b --no-pager
+```
+
 All 18 packaged Docker scenarios passed, including a UID 12000 file under `share/countlyFiles/`. The fixture confirmed that the worker logged its findings, preserved the affected home and continued with other eligible homes.
 
 ### Per-UID status and live owner inspection in 0.3.10

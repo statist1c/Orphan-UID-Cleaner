@@ -224,6 +224,15 @@ if (require.main === module) {
         };
         tick();
         setInterval(tick, interval);
+        setTimeout(() => {
+            try {
+                const held = new Set(inventory().slots.filter(slot => slot.state === 'held').map(slot => slot.uid));
+                const reports = require('./boot-cleanup').retryOwnershipDiagnostics(uid => held.has(uid));
+                reports.forEach(report => console.log(JSON.stringify({event:'ownership-diagnostic-retry', report})));
+            } catch (error) {
+                console.error('Ownership diagnostic retry unavailable: ' + (error.code || error.name));
+            }
+        }, 60000);
     }
 }
 

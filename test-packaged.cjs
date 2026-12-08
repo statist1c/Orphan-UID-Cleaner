@@ -244,6 +244,15 @@ if(['interrupt','reassigned','partial','profile-interrupt','companion-interrupt'
         assert.equal(diagnostic.ownerUid,12000);
         assert.equal(diagnostic.relative,'share/countlyFiles/events.json');
         assert(Array.isArray(diagnostic.references));
+        assert(Array.isArray(diagnostic.incompleteReasons));
+        assert.equal(diagnostic.quota.state,'row-missing');
+        assert.deepStrictEqual(worker.retryOwnershipDiagnostics(() => false), []);
+        const retries = worker.retryOwnershipDiagnostics(uid => uid === blocked);
+        assert.equal(retries.length,1);
+        assert.equal(retries[0].diagnostics[0].ownerUid,12000);
+        assert.equal(retries[0].diagnostics[0].quota.state,'row-missing');
+        assert(fs.existsSync(home(blocked)+'/share/countlyFiles/events.json'));
+        assert(state.has(blocked));
         const liveCheck = worker.inspectUnexpectedOwners(blocked);
     assert.equal(liveCheck.diagnostics[0].ownerUid,12000);
     assert.equal(liveCheck.diagnostics[0].relative,'share/countlyFiles/events.json');
