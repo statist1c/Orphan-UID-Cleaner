@@ -4,11 +4,15 @@
 
 **Testers and contributors are welcome.** If you own an iDrive 7 MGU and want to test, we'd appreciate your firmware and tool versions, before-and-after UID counts, and redacted cleanup logs. If you'd like to contribute code, help with diagnostics, recovery logic, or packaging is welcome. [Log collection instructions](#logs-and-recovery-records) · [Join the discussion](https://github.com/robertnisipeanu/mgu-store/issues/387)
 
-Thanks to [Bosch-pixel](https://github.com/Bosch-pixel) for testing on his BMW 545e G30 LCI, confirming installation at zero free UIDs, and sharing the cleanup logs and before-and-after inventories that helped improve the tool. [On-car test report](https://github.com/robertnisipeanu/mgu-store/issues/387#issuecomment-7491894335)
-
 The owner's test baseline is MGU firmware `P18_23w44.2-1-3 mgu-high`, MainApp `8.3.2-pr-847.1`, MGU Deploy `0.8.41`, and MGU Updater `0.8.69`.
 
 An optional MGU Store tool for BMW iDrive 7. It detects obsolete BMW app homes that still hold application UIDs and prepares recovery on the head unit. It uses JavaScript and the MGU's existing Node runtime.
+
+## Special thanks to Bosch-pixel
+
+[Bosch-pixel](https://github.com/Bosch-pixel) has been our only independent on-car tester so far and the project's biggest help. He kept testing successive builds on his BMW 545e G30 LCI and shared detailed logs and before-and-after UID counts. He confirmed that the cleaner could install with zero free app UIDs and later verified four UID recoveries on 0.4.2, including one with a 107.5 MiB backup.
+
+His reports on oversized backups and unresolved file ownership led directly to better backup reporting and the ownership checks in 0.4.3. Thank you, Bosch-pixel, for the time, care, and patience you put into making this tool better for everyone. [On-car test report](https://github.com/robertnisipeanu/mgu-store/issues/387#issuecomment-7527981764)
 
 ## How it works
 
