@@ -225,15 +225,26 @@ if (require.main === module) {
         tick();
         setInterval(tick, interval);
         setTimeout(() => {
-            try {
+            logOwnershipRetry(() => {
                 const held = new Set(inventory().slots.filter(slot => slot.state === 'held').map(slot => slot.uid));
-                const reports = require('./boot-cleanup').retryOwnershipDiagnostics(uid => held.has(uid));
-                reports.forEach(report => console.log(JSON.stringify({event:'ownership-diagnostic-retry', report})));
-            } catch (error) {
-                console.error('Ownership diagnostic retry unavailable: ' + (error.code || error.name));
-            }
+                return require('./boot-cleanup').retryOwnershipDiagnostics(uid => held.has(uid));
+            });
         }, 60000);
     }
 }
 
-module.exports = { cleanupPlans, summarize, inspectOwnership };
+function logOwnershipRetry(retry, write = console.log) {
+    let reports;
+    try {
+        reports = retry();
+    } catch (error) {
+        write(JSON.stringify({event:'ownership-diagnostic-retry-summary', status:'failed',
+            reason:error.code || error.name}));
+        return;
+    }
+    reports.forEach(report => write(JSON.stringify({event:'ownership-diagnostic-retry', report})));
+    write(JSON.stringify({event:'ownership-diagnostic-retry-summary',
+        status:reports.length ? 'completed' : 'no-eligible-cases', checked:reports.length}));
+}
+
+module.exports = { cleanupPlans, summarize, inspectOwnership, logOwnershipRetry };

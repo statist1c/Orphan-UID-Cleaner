@@ -28,7 +28,7 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.4.3** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.4.4** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
@@ -177,6 +177,10 @@ journalctl -u orphan-uid-cleaner.service -b --no-pager
 ```
 
 All 18 packaged Docker scenarios passed, including a UID 12000 file under `share/countlyFiles/`. The fixture confirmed that the worker logged its findings, preserved the affected home and continued with other eligible homes.
+
+### Ownership retry summaries in 0.4.4
+
+The running service writes an `ownership-diagnostic-retry-summary` entry each time the scheduled ownership check runs. It reports `completed` with the number checked, `no-eligible-cases` when no pending case is still held, or `failed` with an error code if available. The per-case diagnostic entries remain available in the same journal.
 
 ### What to collect when a home is skipped
 

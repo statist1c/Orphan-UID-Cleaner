@@ -250,6 +250,18 @@ if(['interrupt','reassigned','partial','profile-interrupt','companion-interrupt'
         const retries = worker.retryOwnershipDiagnostics(uid => uid === blocked);
         assert.equal(retries.length,1);
         assert.equal(retries[0].diagnostics[0].ownerUid,12000);
+        const {logOwnershipRetry} = require(source+'/cleaner');
+        const journal = [];
+        const write = line => journal.push(JSON.parse(line));
+        logOwnershipRetry(() => worker.retryOwnershipDiagnostics(() => false), write);
+        logOwnershipRetry(() => retries, write);
+        logOwnershipRetry(() => { throw Object.assign(new Error('inventory unavailable'), {code:'EIO'}); }, write);
+        assert.deepStrictEqual(journal, [
+            {event:'ownership-diagnostic-retry-summary', status:'no-eligible-cases', checked:0},
+            {event:'ownership-diagnostic-retry', report:retries[0]},
+            {event:'ownership-diagnostic-retry-summary', status:'completed', checked:1},
+            {event:'ownership-diagnostic-retry-summary', status:'failed', reason:'EIO'}
+        ]);
         assert.equal(retries[0].diagnostics[0].quota.state,'row-missing');
         assert(fs.existsSync(home(blocked)+'/share/countlyFiles/events.json'));
         assert(state.has(blocked));

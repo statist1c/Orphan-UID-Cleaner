@@ -1,7 +1,7 @@
 {
   "id": "orphan-uid-cleaner",
   "kind": "tool",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "title": "Orphan UID Cleaner",
   "description": "Test tool for automatic, backed-up recovery of orphaned BMW iDrive 7 app UIDs.",
   "optional": true,
