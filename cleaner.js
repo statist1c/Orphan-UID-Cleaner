@@ -233,7 +233,7 @@ if (require.main === module) {
     }
 }
 
-function logOwnershipRetry(retry, write = console.log) {
+function logOwnershipRetry(retry, write = console.error) {
     let reports;
     try {
         reports = retry();

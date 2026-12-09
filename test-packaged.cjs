@@ -251,6 +251,13 @@ if(['interrupt','reassigned','partial','profile-interrupt','companion-interrupt'
         assert.equal(retries.length,1);
         assert.equal(retries[0].diagnostics[0].ownerUid,12000);
         const {logOwnershipRetry} = require(source+'/cleaner');
+        const captured = cp.spawnSync(process.execPath, ['-e',
+            'require(' + JSON.stringify(source + '/cleaner') + ').logOwnershipRetry(() => [])'
+        ], {stdio:['ignore','ignore','pipe'], encoding:'utf8'});
+        assert.strictEqual(captured.status, 0);
+        assert.deepStrictEqual(JSON.parse(captured.stderr), {
+            event:'ownership-diagnostic-retry-summary', status:'no-eligible-cases', checked:0
+        });
         const journal = [];
         const write = line => journal.push(JSON.parse(line));
         logOwnershipRetry(() => worker.retryOwnershipDiagnostics(() => false), write);
