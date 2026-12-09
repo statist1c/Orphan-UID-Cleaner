@@ -191,6 +191,26 @@ if(mode==='priority') {
     console.log('PASS priority');
     process.exit(0);
 }
+if(mode==='manual-recovery') {
+    const shared = '/var/opt/mgu-cleaner-status';
+    create(shared);
+    fs.writeFileSync(shared+'/automatic-off','');
+    const chosen = fs.lstatSync(home(blocked));
+    const request = {uid:blocked,app:appName,activeUid:12203,mtime:chosen.mtime.getTime(),
+        device:chosen.dev,inode:chosen.ino};
+    const queue = shared+'/manual-request.json';
+    fs.writeFileSync(queue,JSON.stringify(Object.assign({},request,{inode:chosen.ino+1})));
+    assert.deepStrictEqual(worker.run(cleanupPlans(inventory()),plans),[]);
+    assert(fs.existsSync(home(blocked)));
+    fs.writeFileSync(queue,JSON.stringify(request));
+    assert.deepStrictEqual(worker.run(cleanupPlans(inventory()),plans).map(row=>row.uid),[blocked]);
+    assert(fs.existsSync(home(newest)) && fs.existsSync(home(blocked+1)));
+    assert(!fs.existsSync(queue));
+    assert(fs.readdirSync(storage).some(name=>name.startsWith(blocked+'-') &&
+        fs.existsSync(storage+'/'+name+'/released')));
+    console.log('PASS manual-recovery');
+    process.exit(0);
+}
 if(mode==='automatic-off') {
     const shared = '/var/opt/mgu-cleaner-status';
     create(shared);

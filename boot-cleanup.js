@@ -617,6 +617,39 @@ function execute(plans, getPlans, results, skips, summary) {
     if (fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) {
         throw new Error('Interrupted cleanup requires inspection');
     }
+    const manualFile = '/var/opt/mgu-cleaner-status/manual-request.json';
+    if (fs.existsSync(manualFile)) {
+        const requested = JSON.parse(fs.readFileSync(manualFile,'utf8'));
+        const plan = getPlans().find(batch => batch.name === requested.app && batch.activeUid === requested.activeUid &&
+            batch.review.some(row => row.uid === requested.uid && row.mtime === requested.mtime));
+        if (plan && fs.readdirSync(storage).filter(name => /^\d+-/.test(name)).length < 100) {
+            const row = plan.review.find(item => item.uid === requested.uid);
+            const stillEligible = () => {
+                let stat;
+                try { stat = fs.lstatSync(path.join(root,'oap_'+row.uid)); }
+                catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+                return stat.isDirectory() && stat.ino === requested.inode && stat.dev === requested.device &&
+                    stat.mtime.getTime() === requested.mtime && getPlans().some(batch =>
+                        batch.activeUid === requested.activeUid && batch.name === requested.app &&
+                        batch.review.some(item => item.uid === row.uid && item.mtime === requested.mtime));
+            };
+            if (stillEligible()) {
+                summary.attempted++;
+                try {
+                    const timing = {}, started = Date.now();
+                    results.push(reclaim(row, stillEligible, plan.activeUid, timing));
+                    summary.successful.push(Object.assign({totalMs:Date.now()-started},timing));
+                    log('manual-released', {uid:row.uid, app:plan.name});
+                } catch (error) {
+                    if (fs.existsSync(transactionFile)) throw error;
+                    skips.set(row.uid,error.message);
+                    log('manual-skipped', {uid:row.uid, reason:error.message});
+                }
+            } else log('manual-skipped',{uid:requested.uid,reason:'Home changed since confirmation'});
+        } else log('manual-skipped',{uid:requested.uid,reason:'Candidate no longer eligible or backup cap reached'});
+        fs.unlinkSync(manualFile);
+        sync(path.dirname(manualFile));
+    }
     if (fs.existsSync('/var/opt/mgu-cleaner-status/automatic-off')) {
         summary.stopReason = 'automatic-off';
         log('deferred', {reason:summary.stopReason});
