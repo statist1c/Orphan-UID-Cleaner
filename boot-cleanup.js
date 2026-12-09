@@ -617,6 +617,11 @@ function execute(plans, getPlans, results, skips, summary) {
     if (fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) {
         throw new Error('Interrupted cleanup requires inspection');
     }
+    if (fs.existsSync('/var/opt/mgu-cleaner-status/automatic-off')) {
+        summary.stopReason = 'automatic-off';
+        log('deferred', {reason:summary.stopReason});
+        return results;
+    }
     let pending = fs.existsSync(pendingFile) ? JSON.parse(fs.readFileSync(pendingFile, 'utf8')) : [];
     const carried = new Set(pending);
     plans.forEach(plan => {
@@ -700,6 +705,44 @@ function execute(plans, getPlans, results, skips, summary) {
     return results;
 }
 
+// Shared, bounded view for head-unit apps. Recovery logs and archives stay private.
+function publishStatus(current) {
+    const directory = '/var/opt/mgu-cleaner-status';
+    try { fs.mkdirSync(directory, 0o700); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.uid !== 0 || (stat.mode & 0o022))
+        throw new Error('Unsafe cleaner status directory');
+    const file = path.join(directory, 'status.json');
+    let history = [];
+    if (fs.existsSync(file)) {
+        const previous = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (previous.schema === 1 && Array.isArray(previous.history)) history = previous.history;
+    }
+    const label = reason => {
+        if (/owner|quota/i.test(reason)) return 'Ownership or quota check';
+        if (/backup|archive|space/i.test(reason)) return 'Backup or storage check';
+        if (/running|reference|mount/i.test(reason)) return 'Home in use';
+        return 'Eligibility check';
+    };
+    const recent = {at:current.at, outcome:current.outcome, released:current.run.released,
+        stopReason:current.run.stopReason, apps:current.apps.filter(app => app.released.length)
+            .map(app => ({app:app.app,uids:app.released}))};
+    const apps = current.apps.filter(app => app.orphanedCount).map(app => ({
+        app:app.app, orphaned:app.orphanedCount, ready:app.ready || 0, deferred:app.deferred || 0,
+        skipped:(app.statuses || []).filter(row => row.reason).map(row => ({uid:row.uid,reason:label(row.reason)}))
+    }));
+    const temp = file + '.' + process.pid + '.next';
+    try {
+        fs.writeFileSync(temp, JSON.stringify({schema:1, at:current.at, counts:current.after,
+            apps, history:[recent].concat(history.filter(row => row.at !== recent.at)).slice(0,12)}),
+            {flag:'wx',mode:0o600});
+        fs.renameSync(temp,file);
+    } finally {
+        if (fs.existsSync(temp)) fs.unlinkSync(temp);
+    }
+}
+
 function saveInventory(report, results, outcome, skips, runSummary) {
     if (!report) return;
     try {
@@ -708,9 +751,11 @@ function saveInventory(report, results, outcome, skips, runSummary) {
         if (previous) writeRecord(current + '.previous', previous);
         const pending = fs.existsSync(pendingFile) ? JSON.parse(fs.readFileSync(pendingFile, 'utf8')) : [];
         const after = report.after(results, pending, skips, previous);
-        writeRecord(current, {at:new Date().toISOString(),
-            boot:bootId(), runId,
-            outcome, run:runSummary, before:report.before, after:after.totals, apps:after.apps});
+        const inventory = {at:new Date().toISOString(), boot:bootId(), runId,
+            outcome, run:runSummary, before:report.before, after:after.totals, apps:after.apps};
+        writeRecord(current, inventory);
+        try { publishStatus(inventory); }
+        catch (error) { log('shared-status-unavailable', {reason:error.code || error.message}); }
         log('inventory', {before:report.before, after:after.totals, report:'uid-report.json'});
     } catch (error) {
         console.error('Final UID inventory unavailable: ' + error.message);

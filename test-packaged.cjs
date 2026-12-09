@@ -168,6 +168,13 @@ if(mode==='report') {
     assert(events.some(row=>row.event==='timing' && Number.isFinite(row.phases.backupMs)));
     worker.run([],plans,spec);
     assert.deepStrictEqual(JSON.parse(fs.readFileSync(file+'.previous','utf8')),report);
+    const shared = '/var/opt/mgu-cleaner-status/status.json';
+    const projection = JSON.parse(fs.readFileSync(shared,'utf8'));
+    assert.equal(projection.schema,1);
+    assert.deepStrictEqual(projection.counts,report.after);
+    assert(projection.history.some(run => run.apps.some(app => app.uids.includes(12204))));
+    assert.equal(fs.statSync(shared).mode & 0o077,0);
+    assert(!JSON.stringify(projection).includes('/var/opt/'));
     console.log('PASS report');
     process.exit(0);
 }
@@ -182,6 +189,19 @@ if(mode==='priority') {
     assert(entries.findIndex(row=>row.event==='released')<entries.findIndex(row=>row.event==='skipped'));
     assert(entries.some(row=>row.event==='skipped' && row.reason.includes('quota=2, archived=1')));
     console.log('PASS priority');
+    process.exit(0);
+}
+if(mode==='automatic-off') {
+    const shared = '/var/opt/mgu-cleaner-status';
+    create(shared);
+    fs.writeFileSync(shared+'/automatic-off','');
+    assert.deepStrictEqual(worker.run(cleanupPlans(inventory()),plans),[]);
+    assert(fs.existsSync(home(blocked)));
+    assert(fs.readFileSync(storage+'/cleanup.jsonl','utf8').includes('automatic-off'));
+    fs.unlinkSync(shared+'/automatic-off');
+    assert.deepStrictEqual(worker.run(cleanupPlans(inventory()),plans).map(row=>row.uid),
+        [12204,12205,12206,12207]);
+    console.log('PASS automatic-off');
     process.exit(0);
 }
 if(mode==='logs') {

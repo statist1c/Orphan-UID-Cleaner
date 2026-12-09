@@ -14,6 +14,12 @@ An optional MGU Store tool for BMW iDrive 7. It detects obsolete BMW app homes t
 
 His reports on oversized backups and unresolved file ownership led directly to better backup reporting and the ownership checks in 0.4.3. Thank you, Bosch-pixel, for the time, care, and patience you put into making this tool better for everyone. [On-car test report](https://github.com/robertnisipeanu/mgu-store/issues/387#issuecomment-7527981764)
 
+## System Monitor and DevConnect
+
+Version 0.4.7 prepares a bounded status report for System Monitor Maintenance Tool 0.2.0. In [System Monitor 1.1.5](https://github.com/statist1c/idrive7-system-monitor), open **Maintenance → Orphan UID Cleaner** to view it. It includes UID counts, recent releases, and categories for deferred or skipped work. The tool serves it to the authorized head-unit apps. The cleaner's private logs and backup archives stay separate.
+
+Automatic cleanup is on by default. Turning it off from either head-unit app skips new cleanup work at startup. The next boot still completes recovery for an already-staged transaction, if present.
+
 ## How it works
 
 The service audits at startup and every 15 minutes. When five or more quota-held orphan homes match a currently registered BMW app, it selects the newest orphan to keep and lists the others oldest first. Age comes from the home directory's modification time. A higher UID breaks timestamp ties.
@@ -28,7 +34,7 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.4.6** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.4.7** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
