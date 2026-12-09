@@ -11,6 +11,8 @@ const quotaPath = '/var/opt';
 const maxBytes = 192 * 1024 * 1024;
 const maxEntries = 2000;
 const reserveBytes = 64 * 1024 * 1024;
+const bootId = () => fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+let runId;
 
 function command(file, args, options) {
     return execFileSync(file, args, Object.assign({ timeout: 15000, maxBuffer: 8 * 1024 * 1024 }, options));
@@ -102,7 +104,7 @@ function unexpectedOwner(file, relative, stat, reason) {
     return error;
 }
 
-function diagnoseOwner(uid, details) {
+function diagnoseOwner(uid, details, live = false) {
     const {file,dev,inode} = details;
     const report = Object.assign({}, details);
     delete report.file;
@@ -120,6 +122,15 @@ function diagnoseOwner(uid, details) {
         const reason = error ? check + ': ' + (error.code || error.name) : check;
         if (!report.incompleteReasons.includes(reason)) report.incompleteReasons.push(reason);
     };
+    if (live) {
+        try {
+            const basename = path.basename(file);
+            const literal = fs.readdirSync(path.dirname(file), {encoding:'buffer'})
+                .some(entry => entry.equals(Buffer.from(basename, 'utf8')));
+            report.filename = {basename, literal};
+            if (!literal) incomplete('filename-no-longer-present');
+        } catch (error) { incomplete('filename-verification', error); }
+    }
     report.quota = {state:'unavailable'};
     try {
         const current = fs.lstatSync(file);
@@ -146,11 +157,13 @@ function diagnoseOwner(uid, details) {
             if (Number(info.userId) === report.ownerUid) report.registryApps.push(name.slice(0,-5));
         });
     } catch (error) { incomplete('registry', error); }
-    const deadline = Date.now() + 1000;
+    const maxMs = live ? 2500 : 1000;
+    const maxFds = live ? 10000 : 3000;
+    const deadline = Date.now() + maxMs;
     let checked = 0;
     try {
         for (const pid of fs.readdirSync('/proc').filter(name => /^\d+$/.test(name))) {
-            if (Date.now() >= deadline || checked >= 3000) { incomplete('process-scan-budget'); break; }
+            if (Date.now() >= deadline || checked >= maxFds) { incomplete('process-scan-budget'); break; }
             const proc = '/proc/' + pid;
             try {
                 const status = fs.readFileSync(proc+'/status','utf8');
@@ -161,7 +174,8 @@ function diagnoseOwner(uid, details) {
                 }
                 const fds = fs.readdirSync(proc+'/fd');
                 for (const fd of fds) {
-                    if (Date.now() >= deadline || checked++ >= 3000) { incomplete('process-scan-budget'); break; }
+                    if (Date.now() >= deadline || checked >= maxFds) { incomplete('process-scan-budget'); break; }
+                    checked++;
                     try {
                         const candidate = fs.statSync(proc+'/fd/'+fd);
                         if (candidate.dev === dev && candidate.ino === inode && report.references.length < 20) {
@@ -181,6 +195,7 @@ function diagnoseOwner(uid, details) {
             }
         }
     } catch (error) { incomplete('process-list', error); }
+    report.processScan = {maxMs, maxFds, checkedFds:checked};
     return report;
 }
 
@@ -286,7 +301,8 @@ function log(event, details) {
     }
     fs.appendFileSync(logFile, JSON.stringify(Object.assign({
         at: new Date().toISOString(),
-        boot: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+        boot: bootId(),
+        runId, source:'orphan-uid-cleaner',
         event
     }, details)) + '\n', { mode: 0o600 });
     sync(logFile);
@@ -563,6 +579,7 @@ function reclaim(candidate, refreshPlan, activeUid, timing) {
     log('backup-size', {uid, app:candidate.name, bytes, entries:rows.length});
     const backup = fs.mkdtempSync(path.join(storage, uid + '-'));
     const archive = path.join(backup, 'home.tgz');
+    log('backup-started', {uid, app:candidate.name});
     command('tar', ['-czf', archive, '--format', 'pax', '--acls', '--xattrs', '--fflags',
         '-C', '/'].concat(homes.map(home => home.slice(1))));
     verifyArchive(archive, backup, rows);
@@ -574,12 +591,13 @@ function reclaim(candidate, refreshPlan, activeUid, timing) {
     sync(path.join(backup, 'manifest.json'));
     sync(backup);
     sync(storage);
+    log('backup-verified', {uid, app:candidate.name});
 
     if (!refreshPlan() || JSON.stringify(homes) !== JSON.stringify(cleanupRoots(uid).concat(includeCompanions ? findCompanions(uid) : [])) ||
         JSON.stringify(rows) !== JSON.stringify(scan(homes)) ||
         JSON.stringify(held) !== JSON.stringify(quota(uid))) throw new Error('Candidate changed');
 
-    const transaction = { uid, directory: path.basename(backup) };
+    const transaction = { uid, directory: path.basename(backup), boot:bootId(), runId };
     writeRecord(transactionFile, transaction);
     log('staging', { uid, app: candidate.name });
     mark('recheckMs');
@@ -590,13 +608,17 @@ function reclaim(candidate, refreshPlan, activeUid, timing) {
 
 function execute(plans, getPlans, results, skips, summary) {
     if (fs.existsSync(transactionFile)) {
-        const recovered = finishTransaction(JSON.parse(fs.readFileSync(transactionFile, 'utf8')), true);
+        const transaction = JSON.parse(fs.readFileSync(transactionFile, 'utf8'));
+        log('transaction-resume', {uid:transaction.uid, originBoot:transaction.boot || null,
+            originRunId:transaction.runId || null});
+        const recovered = finishTransaction(transaction, true);
         if (recovered) results.push(recovered);
     }
     if (fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) {
         throw new Error('Interrupted cleanup requires inspection');
     }
     let pending = fs.existsSync(pendingFile) ? JSON.parse(fs.readFileSync(pendingFile, 'utf8')) : [];
+    const carried = new Set(pending);
     plans.forEach(plan => {
         const previous = pending.find(batch => batch.name === plan.name);
         if (!previous || previous.activeUid !== plan.activeUid || previous.keep.uid !== plan.keep.uid) {
@@ -604,6 +626,8 @@ function execute(plans, getPlans, results, skips, summary) {
             pending.push(plan);
         }
     });
+    log('queue-loaded', {groups:pending.map(batch => ({app:batch.name,
+        source:carried.has(batch) ? 'carried-over' : 'current-scan', candidates:batch.review.length}))});
     writeRecord(pendingFile, pending);
     const deadline = Date.now() + 45000;
     let attempted = 0;
@@ -639,6 +663,8 @@ function execute(plans, getPlans, results, skips, summary) {
         if (stillEligible()) {
             attempted++;
             summary.attempted++;
+            log('attempting', {uid:candidate.uid, app:plan.name,
+                queueSource:carried.has(plan) ? 'carried-over' : 'current-scan'});
             let released = false;
             const timing = {}, started = process.hrtime();
             try {
@@ -683,7 +709,7 @@ function saveInventory(report, results, outcome, skips, runSummary) {
         const pending = fs.existsSync(pendingFile) ? JSON.parse(fs.readFileSync(pendingFile, 'utf8')) : [];
         const after = report.after(results, pending, skips, previous);
         writeRecord(current, {at:new Date().toISOString(),
-            boot:fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),
+            boot:bootId(), runId,
             outcome, run:runSummary, before:report.before, after:after.totals, apps:after.apps});
         log('inventory', {before:report.before, after:after.totals, report:'uid-report.json'});
     } catch (error) {
@@ -695,7 +721,10 @@ function run(plans, getPlans, report) {
     process.umask(0o077);
     if (!fs.existsSync(storage)) fs.mkdirSync(storage, 0o700);
     expireLogs();
-    log('started', { groups: plans.map(plan => plan.name) });
+    runId = crypto.randomBytes(8).toString('hex');
+    log('started', {groups:plans.map(plan => plan.name),
+        uptimeSeconds:Number(fs.readFileSync('/proc/uptime','utf8').split(' ')[0]),
+        invocationId:/^[0-9a-f]{32}$/i.test(process.env.INVOCATION_ID || '') ? process.env.INVOCATION_ID : null});
     const results = [], skips = new Map(), started = process.hrtime();
     const summary = {stopReason:'queue-drained', attempted:0, successful:[]};
     function conclusion() {
@@ -723,6 +752,58 @@ function run(plans, getPlans, report) {
     }
 }
 
+function inspectDownloads(home, deadline) {
+    const directory = path.join(home, 'share/downloads');
+    const entries = [], issues = [];
+    let truncated = false;
+    let device;
+    try {
+        const stat = fs.lstatSync(directory);
+        if (!stat.isDirectory() || fs.realpathSync(directory) !== directory ||
+            stat.dev !== fs.lstatSync(home).dev) {
+            return {entries, issues:['downloads is not a local directory'], truncated:true};
+        }
+        device = stat.dev;
+    } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        return {entries, issues:[error.code || error.name], truncated:true};
+    }
+    function walk(parent) {
+        for (const name of fs.readdirSync(parent).sort()) {
+            if (entries.length + issues.length >= 128 || Date.now() >= deadline) {
+                truncated = true;
+                return;
+            }
+            const file = path.join(parent, name);
+            const relative = path.relative(directory, file);
+            try {
+                const stat = fs.lstatSync(file);
+                if (stat.dev !== device) {
+                    issues.push({path:relative, reason:'different-filesystem'});
+                    continue;
+                }
+                const type = stat.isDirectory() ? 'directory' :
+                    stat.isSymbolicLink() ? 'symlink' : stat.isFile() ? 'file' : 'other';
+                entries.push({path:relative, type, uid:stat.uid, gid:stat.gid,
+                    bytes:stat.size, mtimeMs:stat.mtime.getTime()});
+                if (type === 'directory') {
+                    if (fs.realpathSync(file) !== file) {
+                        issues.push({path:relative, reason:'directory-path-changed'});
+                        continue;
+                    }
+                    walk(file);
+                    if (truncated) return;
+                }
+            } catch (error) {
+                issues.push({path:relative, reason:error.code || error.name});
+            }
+        }
+    }
+    try { walk(directory); }
+    catch (error) { issues.push(error.code || error.name); }
+    return {entries, issues, truncated};
+}
+
 function inspectUnexpectedOwners(uid, maxDiagnostics = 5) {
     const homes = cleanupRoots(uid);
     const owner = fs.lstatSync(path.join(root, 'oap_12201')).uid;
@@ -734,7 +815,7 @@ function inspectUnexpectedOwners(uid, maxDiagnostics = 5) {
         const stat = fs.lstatSync(file);
         if (stat.dev !== dev) { truncated = true; return; }
         if (stat.uid !== uid && stat.uid !== owner) {
-            diagnostics.push(diagnoseOwner(uid, unexpectedOwner(file, file.slice(home.length + 1) || '.', stat).ownerDetails));
+            diagnostics.push(diagnoseOwner(uid, unexpectedOwner(file, file.slice(home.length + 1) || '.', stat).ownerDetails, true));
             if (diagnostics.length >= maxDiagnostics) { truncated = true; return; }
         }
         if (stat.isDirectory()) {
@@ -744,8 +825,13 @@ function inspectUnexpectedOwners(uid, maxDiagnostics = 5) {
             }
         }
     }
+    const downloadsDeadline = Date.now() + 500;
+    const downloads = homes.slice(0, 4).map((home, index) => {
+        const report = inspectDownloads(home, downloadsDeadline);
+        return report && Object.assign({homeIndex:index}, report);
+    }).filter(Boolean);
     homes.forEach(home => walk(home, home, fs.lstatSync(home).dev));
-    return {uid, homes:homes.length, visited, truncated, diagnostics};
+    return {uid, homes:homes.length, visited, truncated, diagnostics, downloads, downloadsHomesOmitted:Math.max(0, homes.length - 4)};
 }
 
 function retryOwnershipDiagnostics(isHeld) {

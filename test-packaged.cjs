@@ -221,7 +221,18 @@ if(['interrupt','reassigned','partial','profile-interrupt','companion-interrupt'
         }
         assert.deepStrictEqual(worker.run([],plans).map(row=>row.uid),[12204,12205,12206,12207]);
         assert(!fs.existsSync(storage+'/transaction.json'));
-        assert(fs.readFileSync(storage+'/cleanup.jsonl','utf8').includes('resumed-and-released'));
+        const records = fs.readFileSync(storage+'/cleanup.jsonl','utf8').trim().split('\n').map(JSON.parse);
+        const resume = records.find(row => row.event === 'transaction-resume');
+        const release = records.find(row => row.event === 'resumed-and-released');
+        const attempt = records.find(row => row.event === 'attempting' && row.uid === resume.uid);
+        assert.equal(attempt.queueSource, 'current-scan');
+        assert.equal(resume.originBoot, attempt.boot);
+        assert.equal(resume.originRunId, attempt.runId);
+        assert.notEqual(resume.runId, attempt.runId);
+        assert.equal(release.runId, resume.runId);
+        assert.equal(release.source, 'orphan-uid-cleaner');
+        assert(records.some(row => row.event === 'queue-loaded' && row.runId === resume.runId &&
+            row.groups.some(group => group.source === 'carried-over')));
     }
 
 } else {
@@ -270,6 +281,29 @@ if(['interrupt','reassigned','partial','profile-interrupt','companion-interrupt'
             {event:'ownership-diagnostic-retry-summary', status:'failed', reason:'EIO'}
         ]);
         assert.equal(retries[0].diagnostics[0].quota.state,'row-missing');
+        assert.deepStrictEqual(retries[0].diagnostics[0].filename, {basename:'events.json', literal:true});
+        assert.equal(diagnostic.processScan.maxFds,3000);
+        assert.equal(diagnostic.processScan.maxMs,1000);
+        assert.equal(retries[0].diagnostics[0].processScan.maxFds,10000);
+        assert.equal(retries[0].diagnostics[0].processScan.maxMs,2500);
+        const unusual = home(blocked)+'/share/countlyFiles/[object Promise]';
+        const downloads = home(blocked)+'/share/downloads';
+        create(downloads+'/nested');
+        fs.writeFileSync(downloads+'/nested/cache.json','{}');
+        fs.writeFileSync(downloads+'/[object Promise]','test');
+        fs.chownSync(downloads+'/[object Promise]',12000,12000);
+        fs.symlinkSync('/etc',downloads+'/external');
+        const listing = worker.inspectUnexpectedOwners(blocked,1).downloads[0];
+        assert.equal(listing.entries.find(row => row.path === '[object Promise]').uid,12000);
+        assert.equal(listing.entries.find(row => row.path === 'nested/cache.json').bytes,2);
+        assert.equal(listing.entries.find(row => row.path === 'external').type,'symlink');
+        assert(!listing.entries.some(row => row.path.startsWith('external/')));
+        assert.equal(listing.truncated,false);
+        fs.unlinkSync(downloads+'/[object Promise]');
+        fs.renameSync(home(blocked)+'/share/countlyFiles/events.json', unusual);
+        assert.deepStrictEqual(worker.inspectUnexpectedOwners(blocked).diagnostics[0].filename,
+            {basename:'[object Promise]', literal:true});
+        fs.renameSync(unusual, home(blocked)+'/share/countlyFiles/events.json');
         assert(fs.existsSync(home(blocked)+'/share/countlyFiles/events.json'));
         assert(state.has(blocked));
         const liveCheck = worker.inspectUnexpectedOwners(blocked);

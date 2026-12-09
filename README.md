@@ -28,7 +28,7 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.4.5** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.4.6** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
@@ -185,6 +185,22 @@ The running service writes an `ownership-diagnostic-retry-summary` entry each ti
 ### Journal output fix in 0.4.5
 
 Ownership retry messages now go to stderr so they reach the journal on MGUs configured to discard stdout. Thanks to Bosch-pixel for identifying the output setting on his MGU. [On-car report](https://github.com/robertnisipeanu/mgu-store/issues/387#issuecomment-7547509334)
+
+### Boot and cleanup attribution in 0.4.6
+
+Every cleanup event includes its kernel boot ID, cleaner run ID, and source. Startup records also show system uptime and the systemd invocation ID when available. `queue-loaded` distinguishes carried-over batches from the current scan, and `attempting` records the queue source for each UID. If a staged transaction resumes, `transaction-resume` shows the original boot and run when the transaction was created by 0.4.6 or later. The backup start and successful verification are recorded separately. A release is confirmed by `released` or `resumed-and-released`.
+
+Live ownership diagnostics compare the reported basename with directory entries, so a name such as `[object Promise]` can be confirmed as literal. The live process scan allows up to 2.5 seconds and 10,000 file descriptors per diagnostic, and reports the limits and the number checked. Boot cleanup diagnostics retain their 1-second and 3,000-descriptor limits.
+
+The read-only retry and `--inspect-owner` also report a recursive metadata inventory of `share/downloads` for up to four inspected homes. Each listing shows relative paths, types, ownership, sizes, and modification times, with a 128-entry limit per home and a shared time budget. Symlinks are listed without following them. File contents are never logged. Review relative filenames for sensitive information before sharing reports.
+
+For an unexpected restart, preserve both `cleanup.jsonl` and `cleanup.jsonl.previous` under the recovery directory, along with the relevant MGU Store deploy logs. Use the boot ID to match the cleaner records to the system journal. A new boot ID confirms a kernel boot. The cleaner records its own actions, and the platform journal may have more evidence about what caused the restart.
+
+```sh
+journalctl --list-boots
+journalctl -b <boot-id> -u orphan-uid-cleaner-boot.service --no-pager
+journalctl -b <previous-boot-id> -n 150 --no-pager
+```
 
 ### What to collect when a home is skipped
 
