@@ -913,19 +913,44 @@ function inspectUnexpectedOwners(uid, maxDiagnostics = 5) {
 }
 
 function retryOwnershipDiagnostics(isHeld) {
-    if (!fs.existsSync(pendingFile)) return [];
-    const pending = JSON.parse(fs.readFileSync(pendingFile, 'utf8'));
-    const reports = [];
-    for (const batch of pending) {
-        for (const row of batch.review) {
-            if (!row.retryOwnership || !isHeld(row.uid)) continue;
+    const pending = fs.existsSync(pendingFile) ? JSON.parse(fs.readFileSync(pendingFile, 'utf8')) : [];
+    const latest = new Map();
+    for (const file of [logFile + '.previous', logFile]) {
+        if (!fs.existsSync(file)) continue;
+        fs.readFileSync(file,'utf8').split('\n').forEach(line => {
             try {
-                reports.push(inspectUnexpectedOwners(row.uid, 1));
-            } catch (error) {
-                reports.push({uid:row.uid, incomplete:true, reason:error.code || error.name});
-            }
-            if (reports.length >= 3) return reports;
+                const row = JSON.parse(line);
+                if (row.event === 'manual-skipped' || row.event === 'manual-released')
+                    latest.set(row.uid,row);
+            } catch (error) { /* A partial log line is not a result. */ }
+        });
+    }
+    const manual = Array.from(latest.values()).reverse().filter(row =>
+        row.event === 'manual-skipped' && /unexpected owner UID/i.test(row.reason || ''));
+    const candidates = manual.map(row => row.uid).concat(
+        pending.reduce((all,batch) => all.concat(batch.review.filter(row => row.retryOwnership).map(row => row.uid)),[]));
+    const reports = [];
+    for (const uid of new Set(candidates)) {
+        if (!isHeld(uid)) continue;
+        let result;
+        try { result = inspectUnexpectedOwners(uid,1); }
+        catch (error) { result = {uid,incomplete:true,reason:error.code || error.name}; }
+        reports.push(result);
+        const attempt = manual.find(row => row.uid === uid);
+        if (attempt) {
+            const diagnostic = (result.diagnostics || [])[0];
+            try {
+                writeRecord(path.join(storage,'manual-followup-'+uid+'.json'), {
+                    attemptAt:attempt.at, at:new Date().toISOString(),
+                    ownerUid:diagnostic && diagnostic.ownerUid,
+                    quota:diagnostic && diagnostic.quota && diagnostic.quota.state,
+                    references:diagnostic && diagnostic.references.length,
+                    incompleteReasons:diagnostic && diagnostic.incompleteReasons,
+                    truncated:!!result.truncated, error:result.reason
+                });
+            } catch (error) { console.error('Manual ownership follow-up could not be saved'); }
         }
+        if (reports.length >= 3) break;
     }
     return reports;
 }

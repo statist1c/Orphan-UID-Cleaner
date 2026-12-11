@@ -298,7 +298,11 @@ if(['interrupt','reassigned','partial','profile-interrupt','companion-interrupt'
         assert(Array.isArray(diagnostic.incompleteReasons));
         assert.equal(diagnostic.quota.state,'row-missing');
         assert.deepStrictEqual(worker.retryOwnershipDiagnostics(() => false), []);
+        const manualAt = new Date().toISOString();
+        fs.appendFileSync(storage+'/cleanup.jsonl',JSON.stringify({event:'manual-skipped',
+            uid:blocked,at:manualAt,reason:'Unexpected owner UID 12000'})+'\n');
         const retries = worker.retryOwnershipDiagnostics(uid => uid === blocked);
+        assert.equal(JSON.parse(fs.readFileSync(storage+'/manual-followup-'+blocked+'.json','utf8')).attemptAt,manualAt);
         assert.equal(retries.length,1);
         assert.equal(retries[0].diagnostics[0].ownerUid,12000);
         const {logOwnershipRetry} = require(source+'/cleaner');
