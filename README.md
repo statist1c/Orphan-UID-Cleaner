@@ -2,6 +2,8 @@
 
 > **Still in testing on iDrive 7.** MGU Store installation has been confirmed on a car with zero free app UIDs. Subsequent on-car testing confirmed real UID recovery, including 30 UIDs across four runs on 0.3.6 and a 0.3.8 run that recovered 10 while the number of registered apps stayed at 35. The latest ownership diagnostics still need on-car feedback. [Field reports and ongoing investigation](https://github.com/robertnisipeanu/mgu-store/issues/387)
 
+**Diagnostic reporting is on by default in 0.4.11.** To stop uploads to greenxhome.org, use **System Monitor → Maintenance → Orphan UID Cleaner → Diagnostic reporting**. Saved reporting settings carry forward. [What gets sent](#between-boot-diagnostics-and-reporting)
+
 **Testers and contributors are welcome.** If you own an iDrive 7 MGU and want to test, we'd appreciate your firmware and tool versions, before-and-after UID counts, and redacted cleanup logs. If you'd like to contribute code, help with diagnostics, recovery logic, or packaging is welcome. [Log collection instructions](#logs-and-recovery-records) · [Join the discussion](https://github.com/robertnisipeanu/mgu-store/issues/387)
 
 The owner's test baseline is MGU firmware `P18_23w44.2-1-3 mgu-high`, MainApp `8.3.2-pr-847.1`, MGU Deploy `0.8.41`, and MGU Updater `0.8.69`.
@@ -24,19 +26,19 @@ In 0.4.8, System Monitor can queue one selected older BMW orphan for the next st
 
 Version 0.4.9 prioritizes manually refused unexpected-owner cases in the bounded read-only retry. System Monitor 1.1.9 shows recent manual results and the follow-up for the matching attempt. The boot-time limits and release checks stay in place.
 
-## Between-boot diagnostics and opt-in reporting
+## Between-boot diagnostics and reporting
 
 The running service compares the current inventory with the last distinct boot it observed. `/var/opt/orphan-uid-cleaner/recovery/diagnostic-export.json` contains newly held UIDs, the last and current registered UID where known, the boot IDs, the last App Privacy edit record, and redacted refusal categories. A first observation establishes the baseline. A newly held UID is a diagnostic hint and can also reflect an install in progress. The App Privacy fields describe its last record and do not verify the current bundle bytes. Exact refusal reasons and incomplete ownership checks remain in the private recovery logs.
 
-Automatic delivery is off by default. To use a custom receiver, create `/var/opt/orphan-uid-cleaner/reporting.json`, owned by root with mode `0600`, and setting an HTTPS receiver they trust:
+If you use the Cleaner without System Monitor, you can turn reporting off by creating `/var/opt/orphan-uid-cleaner/reporting.json`, owned by root with mode `0600`, with the following contents. You can also specify your own trusted HTTPS receiver.
 
 ```json
-{"enabled":false,"endpoint":"https://your-receiver.example/cleaner/report"}
+{"enabled":false,"endpoint":"https://greenxhome.org/uid-report-receiver.php"}
 ```
 
-System Monitor 1.1.14 with Maintenance Tool 0.4.3 can configure the project receiver at greenxhome.org and let owners opt in using **Diagnostic reporting** in System Monitor’s **Maintenance → Orphan UID Cleaner**.
+System Monitor 1.1.15 with Maintenance Tool 0.4.4 displays the reporting state and lets owners switch it off or back on using **Diagnostic reporting** in System Monitor’s **Maintenance → Orphan UID Cleaner**.
 
-The service sends the compact JSON report only when it observes a new hold or a refusal. After a successful response it skips further sends for that boot. The project receiver stores reports for up to 30 days under its retention policy. The receiver uses client IP addresses for rate limiting. Failed deliveries can retry on subsequent service checks. Raw logs, paths, VIN, and saved credentials are excluded. The receiver needs to accept HTTPS POST requests, and the MGU needs outbound access to it. Remove the file or set `enabled` to `false` to stop reporting.
+The service sends the compact JSON report only when it observes a new hold or a refusal. After a successful response it skips further sends for that boot. The project receiver stores reports for up to 30 days under its retention policy. The receiver uses client IP addresses for rate limiting. Failed deliveries can retry on subsequent service checks. Raw logs, paths, VIN, and saved credentials are excluded. The receiver needs to accept HTTPS POST requests, and the MGU needs outbound access to it. Keep the file with `enabled` set to `false` to stop automatic delivery. Deleting the file restores the default.
 
 ## How it works
 
@@ -52,7 +54,7 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.4.10** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source and confirm it shows **Orphan UID Cleaner 0.4.11** before installing. After installing or updating, use the Store’s restart prompt while parked to run the cleaner on the next startup. For USB installation, place the package and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 
