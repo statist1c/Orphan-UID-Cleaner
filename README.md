@@ -2,7 +2,7 @@
 
 > **Still in testing on iDrive 7.** MGU Store installation has been confirmed on a car with zero free app UIDs. Subsequent on-car testing confirmed real UID recovery, including 30 UIDs across four runs on 0.3.6 and a 0.3.8 run that recovered 10 while the number of registered apps stayed at 35. The latest ownership diagnostics still need on-car feedback. [Field reports and ongoing investigation](https://github.com/robertnisipeanu/mgu-store/issues/387)
 
-**Diagnostic reporting is on by default in 0.4.11.** To stop uploads to greenxhome.org, use **System Monitor → Maintenance → Orphan UID Cleaner → Diagnostic reporting**. Saved reporting settings carry forward. [What gets sent](#between-boot-diagnostics-and-reporting)
+**Diagnostic reporting is on by default in 0.4.11.** To stop uploads to greenxhome.org, use **System Monitor → Maintenance → Orphan UID Cleaner → Reporting**. Saved reporting settings carry forward. [What gets sent](#between-boot-diagnostics-and-reporting)
 
 **Testers and contributors are welcome.** If you own an iDrive 7 MGU and want to test, we'd appreciate your firmware and tool versions, before-and-after UID counts, and redacted cleanup logs. If you'd like to contribute code, help with diagnostics, recovery logic, or packaging is welcome. [Log collection instructions](#logs-and-recovery-records) · [Join the discussion](https://github.com/robertnisipeanu/mgu-store/issues/387)
 
@@ -36,7 +36,7 @@ If you use the Cleaner without System Monitor, you can turn reporting off by cre
 {"enabled":false,"endpoint":"https://greenxhome.org/uid-report-receiver.php"}
 ```
 
-System Monitor 1.1.15 with Maintenance Tool 0.4.4 displays the reporting state and lets owners switch it off or back on using **Diagnostic reporting** in System Monitor’s **Maintenance → Orphan UID Cleaner**.
+In System Monitor 1.1.16 with Maintenance Tool 0.4.4, open **Maintenance → Orphan UID Cleaner**. The left panel shows **Automatic cleanup** and **Reporting** as separate controls. Use **Reporting** to switch uploads off or back on. **Unavailable** means the app could not confirm the reporting state.
 
 The service sends the compact JSON report only when it observes a new hold or a refusal. After a successful response it skips further sends for that boot. The project receiver stores reports for up to 30 days under its retention policy. The receiver uses client IP addresses for rate limiting. Failed deliveries can retry on subsequent service checks. Raw logs, paths, VIN, and saved credentials are excluded. The receiver needs to accept HTTPS POST requests, and the MGU needs outbound access to it. Keep the file with `enabled` set to `false` to stop automatic delivery. Deleting the file restores the default.
 
