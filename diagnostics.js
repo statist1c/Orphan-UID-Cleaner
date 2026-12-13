@@ -2,6 +2,8 @@
 
 const fs = require('fs');
 const https = require('https');
+const dns = require('dns');
+const {execFile} = require('child_process');
 const path = require('path');
 const {URL} = require('url');
 const state = '/var/opt/orphan-uid-cleaner/recovery';
@@ -18,6 +20,29 @@ function write(name, value) {
     const file = path.join(state,name), tmp = file+'.next';
     fs.writeFileSync(tmp,JSON.stringify(value),{mode:0o600});
     fs.renameSync(tmp,file);
+}
+
+function vehicleSuffix() {
+    const ownVin = process.env.VIN;
+    if (ownVin && /^[A-HJ-NPR-Z0-9]{17}$/.test(ownVin) && ownVin.length === 17)
+        return ownVin.slice(-7);
+    const group = '/sys/fs/cgroup/systemd/oap.slice/oap-foreground.slice/oapcontroller.service/cgroup.procs';
+    let pids;
+    try { pids = fs.readFileSync(group,'utf8').trim().split(/\s+/).slice(0,256); }
+    catch (error) { return null; }
+    let suffix = null;
+    for (const pid of pids) {
+        if (!/^\d+$/.test(pid)) continue;
+        let environment;
+        try { environment = fs.readFileSync('/proc/'+pid+'/environ','utf8'); }
+        catch (error) { continue; }
+        const vin = environment.split('\0').find(entry => entry.length === 21 && /^VIN=[A-HJ-NPR-Z0-9]{17}$/.test(entry));
+        if (!vin) continue;
+        const candidate = vin.slice(-7);
+        if (suffix && suffix !== candidate) return null;
+        suffix = candidate;
+    }
+    return suffix;
 }
 
 function changes(previous, current) {
@@ -56,7 +81,16 @@ function upload(endpoint, payload) {
         const target = new URL(endpoint);
         if (target.protocol !== 'https:' || target.username || target.password || target.hash || target.search)
             return reject(new Error('Invalid reporting endpoint'));
-        const request = https.request({hostname:target.hostname,port:target.port || 443,path:target.pathname,
+        const lease = read('/run/mgu-uplink/lease.json');
+        if (!lease || !Array.isArray(lease.dns) || !lease.dns.length)
+            return reject(new Error('Internet Uplink DNS is unavailable'));
+        dns.setServers(lease.dns);
+        const request = https.request({lookup:(host, options, done) => {
+            dns.resolve4(host,(error, addresses) => {
+                if (error || !addresses.length) return done(error || new Error('No IPv4 address'));
+                done(null,addresses[0],4);
+            });
+        },hostname:target.hostname,port:target.port || 443,path:target.pathname,
             method:'POST',headers:{'Content-Type':'application/json',
             'Content-Length':Buffer.byteLength(payload)}}, response => {
             response.resume();
@@ -96,20 +130,35 @@ async function collect(snapshot) {
     const payload = {schema:1,boot,previousBoot:previous ? previous.boot : null,
         appPrivacyLastRecorded:privacy(),newlyHeld:newlyHeld && newlyHeld.slice(0,100),
         newlyHeldCount:newlyHeld === null ? null : newlyHeld.length,refusals:refusals.slice(0,50)};
-    write('diagnostic-export.json',payload);
     let metadata;
     try { metadata = fs.lstatSync(config); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (metadata && (!metadata.isFile() || metadata.uid !== 0 || (metadata.mode & 0o022))) return;
-    const settings = metadata ? read(config) : defaultSettings;
+    const trusted = metadata && metadata.isFile() && metadata.uid === 0 && !(metadata.mode & 0o022);
+    const settings = !metadata ? defaultSettings : trusted ? read(config) : null;
+    write('diagnostic-export.json',payload);
     if (!settings || settings.enabled !== true || typeof settings.endpoint !== 'string' || sending ||
         (read(path.join(state,'telemetry-sent.json')) || {}).boot === boot ||
         !(refusals.length || newlyHeld && newlyHeld.length)) return;
+    const suffix = settings.vinSuffix || vehicleSuffix();
+    if (typeof suffix === 'string' && suffix.length === 7 && /^[A-HJ-NPR-Z0-9]+$/.test(suffix))
+        payload.vinSuffix = suffix;
     sending = true;
     try {
-        await upload(settings.endpoint,JSON.stringify(payload));
+        const uid = Number(fs.readFileSync('/var/opt/orphan-uid-cleaner/internet-uids','utf8').trim());
+        if (!Number.isInteger(uid) || uid < 59000 || uid > 59999)
+            throw new Error('Diagnostic uploader UID is unavailable');
+        await new Promise((resolve,reject) => {
+            const worker = execFile(process.execPath,[__filename,'--upload',settings.endpoint],
+                {uid,gid:uid,env:{},timeout:12000}, error => error ? reject(new Error('Diagnostic delivery failed')) : resolve());
+            worker.stdin.on('error', () => {});
+            worker.stdin.end(JSON.stringify(payload));
+        });
         write('telemetry-sent.json',{boot});
     } finally { sending = false; }
 }
 
-module.exports = {changes,collect,reasonCode};
+if (require.main === module && process.argv[2] === '--upload') {
+    upload(process.argv[3],fs.readFileSync(0,'utf8')).catch(() => { process.exitCode = 1; });
+}
+
+module.exports = {changes,collect,reasonCode,vehicleSuffix};

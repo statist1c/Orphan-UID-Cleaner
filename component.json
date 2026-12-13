@@ -1,10 +1,12 @@
 {
   "id": "orphan-uid-cleaner",
   "kind": "tool",
-  "version": "0.4.11",
+  "version": "0.4.12",
   "title": "Orphan UID Cleaner",
   "description": "Test tool for backed-up iDrive 7 UID recovery. Diagnostic uploads to greenxhome.org default to on. Disable them in System Monitor Maintenance.",
   "optional": true,
+  "internet": true,
+  "uids": "internet-uids",
   "files": [
     {"path":"diagnostics.js","from":"diagnostics.js","mode":"0644"},
     {
