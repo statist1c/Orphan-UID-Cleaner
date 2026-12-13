@@ -224,6 +224,12 @@ if (require.main === module) {
         };
         tick();
         setInterval(tick, interval);
+        const diagnostics = () => Promise.resolve().then(() => require('./diagnostics').collect(inventory()))
+            .catch(() => console.error('Cleaner diagnostic collection or delivery failed'));
+        setTimeout(() => {
+            diagnostics();
+            setInterval(diagnostics,interval);
+        },90000);
         setTimeout(() => {
             logOwnershipRetry(() => {
                 const held = new Set(inventory().slots.filter(slot => slot.state === 'held').map(slot => slot.uid));
