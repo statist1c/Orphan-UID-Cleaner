@@ -228,7 +228,7 @@ if (require.main === module) {
             .catch(() => console.error('Cleaner diagnostic collection or delivery failed'));
         setTimeout(() => {
             diagnostics();
-            setInterval(diagnostics,interval);
+            setInterval(diagnostics,60 * 1000);
         },90000);
         setTimeout(() => {
             logOwnershipRetry(() => {

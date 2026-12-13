@@ -3,7 +3,7 @@
 const fs = require('fs');
 const https = require('https');
 const dns = require('dns');
-const {execFile} = require('child_process');
+const {execFile,execFileSync} = require('child_process');
 const path = require('path');
 const {URL} = require('url');
 const state = '/var/opt/orphan-uid-cleaner/recovery';
@@ -53,6 +53,59 @@ function changes(previous, current) {
         return {uid, app, previousRegisteredUid:app && previous.registered[app] || null,
             currentRegisteredUid:app && current.registered[app] || null};
     });
+}
+
+function registryTransitions(previous, current, tracked, uptimeSec) {
+    const next = Object.assign(Object.create(null),tracked);
+    if (!previous) return next;
+    for (const app of Object.keys(previous)) {
+        const oldUid = previous[app];
+        const newUid = current[app] || null;
+        if (oldUid === newUid) continue;
+        next[app] = {
+            app, oldUid, newUid, observedAtUptimeSec:uptimeSec,
+            missingAtUptimeSec:newUid === null ? uptimeSec : null
+        };
+    }
+    for (const app of Object.keys(next)) {
+        const row = next[app];
+        if (row.newUid === null && current[app]) {
+            next[app] = Object.assign({},row,{newUid:current[app],observedAtUptimeSec:uptimeSec});
+        }
+    }
+    return next;
+}
+
+function captureStatus(boot) {
+    try {
+        const capture = read('/var/opt/sysmon-mainapp-capture/current/status.json');
+        if (!capture || capture.boot !== boot) return null;
+        const output = execFileSync('systemctl',['show','sysmon-mainapp-capture','oapcontroller',
+            '-p','Id','-p','ExecMainStartTimestampMonotonic'],{encoding:'utf8',timeout:1500});
+        const times = Object.create(null);
+        for (const section of output.trim().split(/\n\s*\n/)) {
+            const id = /^Id=(.+)$/m.exec(section);
+            const time = /^ExecMainStartTimestampMonotonic=(\d+)$/m.exec(section);
+            if (id && time) times[id[1]] = Number(time[1]);
+        }
+        const start = times['sysmon-mainapp-capture.service'];
+        const controller = times['oapcontroller.service'];
+        const beforeAppController = start && controller ? start < controller : null;
+        return {state:capture.state, received:capture.bytes > 0, matchedStartupError:capture.retainedBytes > 0,
+            beforeAppController};
+    } catch (error) { return null; }
+}
+
+function installSnapshots(since, through) {
+    if (!Number.isFinite(since) || !Number.isFinite(through)) return null;
+    try {
+        return fs.readdirSync('/var/opt/mgu-deploy/backups').filter(name => {
+            const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})Z-install$/.exec(name);
+            if (!match) return false;
+            const time = Date.parse(match[1]+'-'+match[2]+'-'+match[3]+'T'+match[4]+':'+match[5]+':'+match[6]+'.'+match[7]+'Z');
+            return time > since && time <= through;
+        }).length;
+    } catch (error) { return null; }
 }
 
 function privacy() {
@@ -108,17 +161,26 @@ async function collect(snapshot) {
     try { fs.mkdirSync(state,0o700); }
     catch (error) { if (error.code !== 'EEXIST') throw error; }
     const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
-    const current = {boot,held:[],homes:Object.create(null),registered:Object.create(null)};
+    const uptimeSec = Math.floor(parseFloat(fs.readFileSync('/proc/uptime','utf8')));
+    const current = {boot, at:Date.now(), held:[],homes:Object.create(null),registered:Object.create(null),
+        counts:{free:0,held:0,registered:0}};
     const appName = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(value);
     snapshot.registry.forEach((uid,id) => { if (appName(id)) current.registered[id]=uid; });
-    snapshot.slots.filter(slot => slot.state === 'held').forEach(slot => {
+    snapshot.slots.forEach(slot => {
+        current.counts[slot.state]++;
+        if (slot.state !== 'held') return;
         current.held.push(slot.uid);
         if (appName(slot.name)) current.homes[slot.uid]=slot.name;
     });
     const baseline = read(path.join(state,'telemetry-baseline.json'));
-    const previous = baseline && (baseline.current.boot === boot ? baseline.previous : baseline.current);
-    const newlyHeld = changes(previous,current);
-    write('telemetry-baseline.json',{current,previous});
+    const last = baseline && baseline.current;
+    const sameBoot = last && last.boot === boot;
+    const previous = sameBoot ? baseline.previous : last;
+    const anchor = sameBoot ? baseline.anchor || previous || last : previous;
+    const transitions = registryTransitions(last && last.registered,current.registered,
+        sameBoot && baseline.transitions || {},uptimeSec);
+    const newlyHeld = changes(anchor,current);
+    write('telemetry-baseline.json',{current,previous,anchor,transitions});
     const report = read(path.join(state,'uid-report.json'));
     const refusals = [];
     if (report && report.boot === boot) {
@@ -127,9 +189,21 @@ async function collect(snapshot) {
                 refusals.push({app:appName(group.app) ? group.app : null,uid:row.uid,reason:reasonCode(row.reason)});
         }));
     }
-    const payload = {schema:1,boot,previousBoot:previous ? previous.boot : null,
-        appPrivacyLastRecorded:privacy(),newlyHeld:newlyHeld && newlyHeld.slice(0,100),
-        newlyHeldCount:newlyHeld === null ? null : newlyHeld.length,refusals:refusals.slice(0,50)};
+    const registry = Object.keys(transitions).sort().map(app => transitions[app]).slice(0,50);
+    const cleanup = report && report.boot === boot && report.run && Number.isInteger(report.run.released)
+        ? {released:report.run.released} : null;
+    const sent = read(path.join(state,'telemetry-sent.json')) || {};
+    const previousSent = sent.boot === boot ? sent : null;
+    const fingerprint = JSON.stringify([registry,newlyHeld,refusals]);
+    const payload = {schema:2,boot,previousBoot:previous ? previous.boot : null,
+        phase:previousSent ? 'follow-up' : 'initial', observedAtUptimeSec:uptimeSec,
+        baseline:anchor ? !anchor.counts ? 'legacy' : anchor.boot === boot ? 'same-boot' : 'complete' : 'missing',
+        inventory:{before:anchor && anchor.counts || null,after:current.counts},
+        activity:{bootChanged:previous ? previous.boot !== boot : null,
+            installSnapshots:installSnapshots(anchor && anchor.at,current.at),cleanup},
+        capture:captureStatus(boot),registry,
+        appPrivacyLastRecorded:privacy(),newlyHeld:newlyHeld && newlyHeld.slice(0,50),
+        newlyHeldCount:newlyHeld === null ? null : newlyHeld.length,refusals:refusals.slice(0,25)};
     let metadata;
     try { metadata = fs.lstatSync(config); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -137,8 +211,8 @@ async function collect(snapshot) {
     const settings = !metadata ? defaultSettings : trusted ? read(config) : null;
     write('diagnostic-export.json',payload);
     if (!settings || settings.enabled !== true || typeof settings.endpoint !== 'string' || sending ||
-        (read(path.join(state,'telemetry-sent.json')) || {}).boot === boot ||
-        !(refusals.length || newlyHeld && newlyHeld.length)) return;
+        (previousSent && (previousSent.phase !== 'initial' || previousSent.fingerprint === fingerprint)) ||
+        !(registry.length || refusals.length || newlyHeld && newlyHeld.length)) return;
     const suffix = settings.vinSuffix || vehicleSuffix();
     if (typeof suffix === 'string' && suffix.length === 7 && /^[A-HJ-NPR-Z0-9]+$/.test(suffix))
         payload.vinSuffix = suffix;
@@ -153,7 +227,7 @@ async function collect(snapshot) {
             worker.stdin.on('error', () => {});
             worker.stdin.end(JSON.stringify(payload));
         });
-        write('telemetry-sent.json',{boot});
+        write('telemetry-sent.json',{boot,phase:payload.phase,fingerprint});
     } finally { sending = false; }
 }
 
@@ -161,4 +235,4 @@ if (require.main === module && process.argv[2] === '--upload') {
     upload(process.argv[3],fs.readFileSync(0,'utf8')).catch(() => { process.exitCode = 1; });
 }
 
-module.exports = {changes,collect,reasonCode,vehicleSuffix};
+module.exports = {changes,collect,reasonCode,vehicleSuffix,registryTransitions};
