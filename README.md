@@ -2,7 +2,7 @@
 
 > **Verified on BMW iDrive 7.** Owners have confirmed MGU Store installation with zero free app UIDs, successful UID recovery at startup, and delivery of diagnostic reports from two head units. [On-car reports](https://github.com/statist1c/Orphan-UID-Cleaner/issues/1)
 
-**Diagnostic reporting is on by default in 0.4.11.** To stop uploads to greenxhome.org, use **System Monitor → Maintenance → Orphan UID Cleaner → Reporting**. Saved reporting settings carry forward. [What gets sent](#between-boot-diagnostics-and-reporting)
+**Control the Cleaner from System Monitor.** Install [System Monitor](https://github.com/statist1c/idrive7-system-monitor) from MGU Store along with its required **System Monitor Maintenance Tool**, then open **Maintenance → Orphan UID Cleaner**. Use **Automatic Cleanup** and **Reporting** to switch each feature on or off. The right panel shows recent cleanup runs and their results. Diagnostic uploads to greenxhome.org default to on, and saved settings carry forward. [What gets sent](#between-boot-diagnostics-and-reporting)
 
 **Testers and contributors are welcome.** If you own an iDrive 7 MGU and want to test, we'd appreciate your firmware and tool versions, before-and-after UID counts, and redacted cleanup logs. If you'd like to contribute code, help with diagnostics, recovery logic, or packaging is welcome. [Log collection instructions](#logs-and-recovery-records) · [Join the discussion](https://github.com/robertnisipeanu/mgu-store/issues/387)
 
