@@ -1,6 +1,6 @@
 # Orphan UID Cleaner
 
-> **Still in testing on iDrive 7.** MGU Store installation has been confirmed on a car with zero free app UIDs. Subsequent on-car testing confirmed real UID recovery, including 30 UIDs across four runs on 0.3.6 and a 0.3.8 run that recovered 10 while the number of registered apps stayed at 35. The latest ownership diagnostics still need on-car feedback. [Field reports and ongoing investigation](https://github.com/robertnisipeanu/mgu-store/issues/387)
+> **Verified on BMW iDrive 7.** Owners have confirmed MGU Store installation with zero free app UIDs, successful UID recovery at startup, and delivery of diagnostic reports from two head units. [On-car reports](https://github.com/statist1c/Orphan-UID-Cleaner/issues/1)
 
 **Diagnostic reporting is on by default in 0.4.11.** To stop uploads to greenxhome.org, use **System Monitor → Maintenance → Orphan UID Cleaner → Reporting**. Saved reporting settings carry forward. [What gets sent](#between-boot-diagnostics-and-reporting)
 
@@ -48,7 +48,7 @@ The service audits at startup and every 15 minutes. When five or more quota-held
 
 The experimental boot worker runs before the OAP controller, with a fresh inventory. It checks reservations, process and file references, mounts, registry identity and quota inode ownership. It archives the public home and matching personal profile homes on the MGU, reads back every regular file and compares its hash, saves the archive checksum and original metadata, and rechecks the candidate. It stages the home by rename, clears quota limits while the staged files still hold the UID, and verifies quota release after removing the staged files. Homes with unsupported metadata, unexplained quota ownership or files owned by another app UID are deferred. The worker has per-home size and entry limits, a per-start time budget and a backup count cap. A durable transaction lets the next boot resume an interrupted cleanup when the backup, remaining files, registry and quota still agree. Unrecognized staged homes and conflicting UID claims stop recovery.
 
-## Install the owner test build
+## Install from MGU Store
 
 The Store package contains JavaScript, systemd units and the OAP controller ordering drop-in. No native compilation is required. Build it with the MGU Store repository's packaging command from a checkout of that repository.
 
@@ -62,11 +62,9 @@ A batch is queued at five copies and can continue on a later startup if it reach
 
 ## When the MGU has zero free app UIDs
 
-Orphan UID Cleaner is packaged as a native MGU Store **Tool**. It installs service files without requesting a BMW app UID, so it should still install when the app UID pool is exhausted. An owner reported that Store tools still installed while apps failed at zero free UIDs. [MGU Store issue #387](https://github.com/robertnisipeanu/mgu-store/issues/387)
+Orphan UID Cleaner is packaged as a native MGU Store **Tool**. It installs service files without requesting a BMW app UID, so it should still install when the app UID pool is exhausted. An iDrive 7 owner confirmed that the Cleaner installed through MGU Store with zero free app UIDs. [MGU Store issue #387](https://github.com/robertnisipeanu/mgu-store/issues/387)
 
 Install the tool from its Store source and restart the MGU while parked. On controller startup, the cleaner can recover app-install capacity when it finds groups of at least five orphaned homes for the same BMW app and the older homes pass its backup and ownership checks. It keeps the newest orphan in each group.
-
-We verified the native tool package offline. Installing this specific tool and reclaiming UIDs on a car starting at exactly zero free UIDs still needs an on-car test.
 
 ## Logs and recovery records
 
@@ -240,6 +238,7 @@ For an unexpected UID 12000 owner, share the redacted `ownership-diagnostic` ent
 
 | Check | Status |
 | --- | --- |
-| Automatic boot worker | Enabled in the owner test package. The first live test checks that the controller waits, that allocation sees the UID as free, and that recovery behaves correctly on the MGU filesystem. |
+| Automatic boot recovery | Verified on iDrive 7. In one recorded run, the Cleaner freed eight slots and all 47 registered apps retained their UIDs. |
+| Diagnostic uploads | Verified on two iDrive 7 head units. |
 
 Manual results and reports from another affected iDrive 7 owner are in [MGU Store issue #387](https://github.com/robertnisipeanu/mgu-store/issues/387). Recovery frees existing UID slots. Investigation of why BMW's installer leaves orphaned homes is ongoing.
