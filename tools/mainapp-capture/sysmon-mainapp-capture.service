@@ -1,0 +1,13 @@
+[Unit]
+Description=System Monitor local MainApp startup capture
+After=dlt.service
+Before=oapcontroller.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node /var/opt/sysmon-mainapp-capture/current/capture.cjs
+TimeoutStopSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

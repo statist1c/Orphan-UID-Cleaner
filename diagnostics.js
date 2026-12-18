@@ -92,7 +92,7 @@ function captureStatus(boot) {
         const controller = times['oapcontroller.service'];
         const beforeAppController = start && controller ? start < controller : null;
         return {state:capture.state, received:capture.bytes > 0, matchedStartupError:capture.retainedBytes > 0,
-            beforeAppController};
+            beforeAppController, oa01Messages:Number.isSafeInteger(capture.oa01Messages) ? capture.oa01Messages : null};
     } catch (error) { return null; }
 }
 
@@ -127,6 +127,13 @@ function reasonCode(reason) {
     if (/quota/i.test(reason)) return 'quota-check';
     if (/backup|archive|space/i.test(reason)) return 'backup-check';
     return 'other-check';
+}
+
+function refusalDetail(reason) {
+    if (/quota row is missing/i.test(reason)) return 'quota-row-missing';
+    if (/quota.*mismatch/i.test(reason)) return 'quota-mismatch';
+    if (/unexpected owner UID/i.test(reason)) return 'unexpected-owner';
+    return null;
 }
 
 function upload(endpoint, payload) {
@@ -177,31 +184,55 @@ async function collect(snapshot) {
     const sameBoot = last && last.boot === boot;
     const previous = sameBoot ? baseline.previous : last;
     const anchor = sameBoot ? baseline.anchor || previous || last : previous;
-    const transitions = registryTransitions(last && last.registered,current.registered,
-        sameBoot && baseline.transitions || {},uptimeSec);
+    const tracked = Object.assign(Object.create(null),baseline && baseline.transitions);
+    if (!sameBoot) {
+        for (const app of Object.keys(tracked)) {
+            const row = tracked[app];
+            if (row.newUid !== null) delete tracked[app];
+            else tracked[app] = Object.assign({},row,{
+                originBoot:row.originBoot || last.boot, missingAtUptimeSec:null, observedAtUptimeSec:uptimeSec
+            });
+        }
+    }
+    const transitions = registryTransitions(last && last.registered,current.registered,tracked,uptimeSec);
     const newlyHeld = changes(anchor,current);
-    write('telemetry-baseline.json',{current,previous,anchor,transitions});
+    const seenHolds = Array.from(new Set((sameBoot && baseline.seenHolds || [])
+        .concat((newlyHeld || []).map(row => row.uid))));
+    write('telemetry-baseline.json',{current,previous,anchor,transitions,seenHolds});
     const report = read(path.join(state,'uid-report.json'));
     const refusals = [];
     if (report && report.boot === boot) {
         (report.apps || []).forEach(group => (group.statuses || []).forEach(row => {
             if (row.reason && row.reasonFromCurrentRun && Number.isSafeInteger(row.uid))
-                refusals.push({app:appName(group.app) ? group.app : null,uid:row.uid,reason:reasonCode(row.reason)});
+                refusals.push({app:appName(group.app) ? group.app : null,uid:row.uid,reason:reasonCode(row.reason),detail:refusalDetail(row.reason)});
         }));
     }
-    const registry = Object.keys(transitions).sort().map(app => transitions[app]).slice(0,50);
+    const heldNow = new Set(current.held);
+    const registry = Object.keys(transitions).sort().map(app => {
+        const row = transitions[app];
+        return Object.assign({},row,{oldUidHeld:heldNow.has(row.oldUid)});
+    }).slice(0,50);
     const cleanup = report && report.boot === boot && report.run && Number.isInteger(report.run.released)
         ? {released:report.run.released} : null;
     const sent = read(path.join(state,'telemetry-sent.json')) || {};
     const previousSent = sent.boot === boot ? sent : null;
-    const fingerprint = JSON.stringify([registry,newlyHeld,refusals]);
+    const capture = captureStatus(boot);
+    const unresolved = Object.keys(transitions).some(app => transitions[app].newUid === null);
+    const afterInitial = previousSent && Number.isInteger(previousSent.uptimeSec)
+        ? uptimeSec - previousSent.uptimeSec : 600;
+    const settling = previousSent && afterInitial < 600 &&
+        (unresolved || afterInitial < 60 || (capture && capture.state !== 'finished'));
+    const fingerprint = JSON.stringify([registry,newlyHeld,refusals,current.counts,seenHolds,cleanup,capture]);
     const payload = {schema:2,boot,previousBoot:previous ? previous.boot : null,
         phase:previousSent ? 'follow-up' : 'initial', observedAtUptimeSec:uptimeSec,
         baseline:anchor ? !anchor.counts ? 'legacy' : anchor.boot === boot ? 'same-boot' : 'complete' : 'missing',
         inventory:{before:anchor && anchor.counts || null,after:current.counts},
         activity:{bootChanged:previous ? previous.boot !== boot : null,
             installSnapshots:installSnapshots(anchor && anchor.at,current.at),cleanup},
-        capture:captureStatus(boot),registry,
+        capture,registry,
+        summary:previousSent ? 'settled' : 'early',
+        slotChanges:{newlyHeld:anchor ? seenHolds.length : null,released:cleanup ? cleanup.released : null,
+            netFree:anchor && anchor.counts ? current.counts.free-anchor.counts.free : null},
         appPrivacyLastRecorded:privacy(),newlyHeld:newlyHeld && newlyHeld.slice(0,50),
         newlyHeldCount:newlyHeld === null ? null : newlyHeld.length,refusals:refusals.slice(0,25)};
     let metadata;
@@ -210,9 +241,9 @@ async function collect(snapshot) {
     const trusted = metadata && metadata.isFile() && metadata.uid === 0 && !(metadata.mode & 0o022);
     const settings = !metadata ? defaultSettings : trusted ? read(config) : null;
     write('diagnostic-export.json',payload);
-    if (!settings || settings.enabled !== true || typeof settings.endpoint !== 'string' || sending ||
-        (previousSent && (previousSent.phase !== 'initial' || previousSent.fingerprint === fingerprint)) ||
-        !(registry.length || refusals.length || newlyHeld && newlyHeld.length)) return;
+    if (!settings || settings.enabled !== true || typeof settings.endpoint !== 'string' || sending || settling ||
+        (previousSent && (previousSent.phase !== 'initial' || (previousSent.fingerprint === fingerprint && !unresolved))) ||
+        !(registry.length || refusals.length || newlyHeld && newlyHeld.length || previousSent && seenHolds.length)) return;
     const suffix = settings.vinSuffix || vehicleSuffix();
     if (typeof suffix === 'string' && suffix.length === 7 && /^[A-HJ-NPR-Z0-9]+$/.test(suffix))
         payload.vinSuffix = suffix;
@@ -227,7 +258,7 @@ async function collect(snapshot) {
             worker.stdin.on('error', () => {});
             worker.stdin.end(JSON.stringify(payload));
         });
-        write('telemetry-sent.json',{boot,phase:payload.phase,fingerprint});
+        write('telemetry-sent.json',{boot,phase:payload.phase,fingerprint,uptimeSec});
     } finally { sending = false; }
 }
 
