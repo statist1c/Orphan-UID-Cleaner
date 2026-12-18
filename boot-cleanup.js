@@ -617,38 +617,61 @@ function execute(plans, getPlans, results, skips, summary) {
     if (fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) {
         throw new Error('Interrupted cleanup requires inspection');
     }
-    const manualFile = '/var/opt/mgu-cleaner-status/manual-request.json';
-    if (fs.existsSync(manualFile)) {
-        const requested = JSON.parse(fs.readFileSync(manualFile,'utf8'));
-        const plan = getPlans().find(batch => batch.name === requested.app && batch.activeUid === requested.activeUid &&
-            batch.review.some(row => row.uid === requested.uid && row.mtime === requested.mtime));
-        if (plan && fs.readdirSync(storage).filter(name => /^\d+-/.test(name)).length < 100) {
-            const row = plan.review.find(item => item.uid === requested.uid);
-            const stillEligible = () => {
-                let stat;
-                try { stat = fs.lstatSync(path.join(root,'oap_'+row.uid)); }
-                catch (error) { if (error.code === 'ENOENT') return false; throw error; }
-                return stat.isDirectory() && stat.ino === requested.inode && stat.dev === requested.device &&
-                    stat.mtime.getTime() === requested.mtime && getPlans().some(batch =>
-                        batch.activeUid === requested.activeUid && batch.name === requested.app &&
-                        batch.review.some(item => item.uid === row.uid && item.mtime === requested.mtime));
-            };
-            if (stillEligible()) {
-                summary.attempted++;
-                try {
-                    const timing = {}, started = Date.now();
-                    results.push(reclaim(row, stillEligible, plan.activeUid, timing));
-                    summary.successful.push(Object.assign({totalMs:Date.now()-started},timing));
-                    log('manual-released', {uid:row.uid, app:plan.name});
-                } catch (error) {
-                    if (fs.existsSync(transactionFile)) throw error;
-                    skips.set(row.uid,error.message);
-                    log('manual-skipped', {uid:row.uid, reason:error.message});
-                }
-            } else log('manual-skipped',{uid:requested.uid,reason:'Home changed since confirmation'});
-        } else log('manual-skipped',{uid:requested.uid,reason:'Candidate no longer eligible or backup cap reached'});
-        fs.unlinkSync(manualFile);
-        sync(path.dirname(manualFile));
+    const deadline = Date.now() + 45000;
+    const manualDirectory = '/var/opt/mgu-cleaner-status/manual-queue';
+    const legacy = '/var/opt/mgu-cleaner-status/manual-request.json';
+    const sources = fs.existsSync(legacy) ? [legacy] : [];
+    if (fs.existsSync(manualDirectory)) {
+        sources.push(...fs.readdirSync(manualDirectory).sort()
+            .filter(name => /^\d{13}-[a-f0-9]{16}\.json$/.test(name))
+            .map(name => path.join(manualDirectory,name)));
+    }
+    const manualBatches = sources.map(file => {
+        const saved = JSON.parse(fs.readFileSync(file,'utf8'));
+        return {file,items:Array.isArray(saved) ? saved : [saved]};
+    });
+    const manualUids = new Set(manualBatches.reduce((uids,batch) => uids.concat(batch.items.map(item => item.uid)),[]));
+    for (const batch of manualBatches) {
+        while (batch.items.length) {
+            if (Date.now() >= deadline || fs.readdirSync(storage).filter(name => /^\d+-/.test(name)).length >= 100) {
+                log('deferred',{reason:'manual-queue-budget',remaining:batch.items.length});
+                break;
+            }
+            const requested = batch.items[0];
+            const plan = getPlans().find(batch => batch.name === requested.app && batch.activeUid === requested.activeUid &&
+                batch.review.some(row => row.uid === requested.uid && row.mtime === requested.mtime));
+            if (plan) {
+                const row = plan.review.find(item => item.uid === requested.uid);
+                const stillEligible = () => {
+                    let stat;
+                    try { stat = fs.lstatSync(path.join(root,'oap_'+row.uid)); }
+                    catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+                    return stat.isDirectory() && stat.ino === requested.inode && stat.dev === requested.device &&
+                        stat.mtime.getTime() === requested.mtime && getPlans().some(batch =>
+                            batch.activeUid === requested.activeUid && batch.name === requested.app &&
+                            batch.review.some(item => item.uid === row.uid && item.mtime === requested.mtime));
+                };
+                if (stillEligible()) {
+                    summary.attempted++;
+                    try {
+                        const timing = {}, started = Date.now();
+                        results.push(reclaim(row, stillEligible, plan.activeUid, timing));
+                        summary.successful.push(Object.assign({totalMs:Date.now()-started},timing));
+                        log('manual-released', {uid:row.uid, app:plan.name});
+                    } catch (error) {
+                        if (fs.existsSync(transactionFile)) throw error;
+                        skips.set(row.uid,error.message);
+                        log('manual-skipped', {uid:row.uid, reason:error.message});
+                    }
+                } else log('manual-skipped',{uid:requested.uid,reason:'Home changed since confirmation'});
+            } else log('manual-skipped',{uid:requested.uid,reason:'Candidate no longer eligible'});
+            batch.items.shift();
+            if (batch.items.length) writeRecord(batch.file,batch.items);
+            else {
+                fs.unlinkSync(batch.file);
+                sync(path.dirname(batch.file));
+            }
+        }
     }
     if (fs.existsSync('/var/opt/mgu-cleaner-status/automatic-off')) {
         summary.stopReason = 'automatic-off';
@@ -667,9 +690,8 @@ function execute(plans, getPlans, results, skips, summary) {
     log('queue-loaded', {groups:pending.map(batch => ({app:batch.name,
         source:carried.has(batch) ? 'carried-over' : 'current-scan', candidates:batch.review.length}))});
     writeRecord(pendingFile, pending);
-    const deadline = Date.now() + 45000;
     let attempted = 0;
-    const retry = new Set();
+    const retry = new Set(manualUids);
     while (pending.length) {
         const backlog = pending.reduce((total, batch) => total + batch.review.length, 0);
         const limit = Date.now() >= deadline ? 'time-budget' :

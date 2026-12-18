@@ -191,6 +191,25 @@ if(mode==='priority') {
     console.log('PASS priority');
     process.exit(0);
 }
+if (mode === 'manual-batch') {
+    const shared = '/var/opt/mgu-cleaner-status';
+    const queue = shared+'/manual-queue';
+    create(queue);
+    fs.writeFileSync(shared+'/automatic-off','');
+    const request = uid => {
+        const stat = fs.lstatSync(home(uid));
+        return {uid,app:appName,activeUid:12203,mtime:stat.mtime.getTime(),device:stat.dev,inode:stat.ino};
+    };
+    fs.writeFileSync(queue+'/1797170000000-0000000000000001.json',JSON.stringify([request(blocked)]));
+    fs.writeFileSync(queue+'/1797170000001-0000000000000002.json',JSON.stringify([
+        Object.assign(request(blocked+1),{inode:-1}),request(blocked+2)
+    ]));
+    assert.deepStrictEqual(worker.run(cleanupPlans(inventory()),plans).map(row => row.uid),[blocked,blocked+2]);
+    assert(fs.existsSync(home(newest)) && fs.existsSync(home(blocked+1)));
+    assert.deepStrictEqual(fs.readdirSync(queue),[]);
+    console.log('PASS manual-batch');
+    process.exit(0);
+}
 if(mode==='manual-recovery') {
     const shared = '/var/opt/mgu-cleaner-status';
     create(shared);
