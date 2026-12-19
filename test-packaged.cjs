@@ -11,6 +11,7 @@ const state = new Map();
 const newest = 12208;
 const blocked = 12204;
 const events = [];
+let quotaReadsAfterClear = 0;
 const companion = ['companion','companion-live','companion-interrupt'].includes(mode);
 const appName = companion ? 'trigger_service' : 'x_call';
 const home = uid => root+'/oap_'+uid;
@@ -88,7 +89,10 @@ if(mode==='budget') {
 cp.execFileSync = (file,args,options) => {
     if(file==='df' && mode==='lowspace') return 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 100 99 1 99% /var/opt\n';
     if(file==='/bin/systemctl') return mode==='active'?'ActiveState=active\n':'ActiveState=inactive\n';
+    if(file==='/bin/sleep' && ['quota-delayed','quota-stalled'].includes(mode)) return Buffer.alloc(0);
     if(file==='/usr/sbin/repquota') {
+        if (mode === 'quota-delayed' && events.includes(blocked) && ++quotaReadsAfterClear === 2)
+            state.set(blocked,[4,0,0,1,0,0]);
         return 'Block limits\n'+Array.from(state).filter(([uid]) =>
             fs.existsSync(home(uid))||fs.readdirSync(root).some(n=>n.startsWith('.'+uid+'-'))||mode==='outside'&&uid===blocked
         ).map(([uid,q])=>'#'+uid+' -- '+q.join(' ')).join('\n');
@@ -101,6 +105,7 @@ cp.execFileSync = (file,args,options) => {
         assert(fs.existsSync(path.join(storage,backup,'manifest.json')));
         if(inject && ['interrupt','reassigned','partial','profile-interrupt','companion-interrupt','counterpart-moved'].includes(mode)) throw Error('Injected quota failure after staging');
         events.push(uid);
+        if (uid === blocked && ['quota-delayed','quota-stalled'].includes(mode)) return Buffer.alloc(0);
         state.set(uid,[4,0,0,hasProfile || (companion && uid===12204) ? 2 : 1,0,0]);
         return Buffer.alloc(0);
     }
@@ -258,6 +263,24 @@ if(mode==='logs') {
     assert(!fs.existsSync(previous));
     assert(fs.statSync(current).size<4096);
     console.log('PASS logs');
+    process.exit(0);
+}
+if (mode === 'quota-delayed' || mode === 'quota-stalled') {
+    if (mode === 'quota-stalled') {
+        assert.throws(()=>worker.run(cleanupPlans(inventory()),plans),/Quota did not clear/);
+        const transaction = JSON.parse(fs.readFileSync(storage+'/transaction.json','utf8'));
+        assert.strictEqual(transaction.uid,blocked);
+        assert(fs.existsSync(root+'/.'+transaction.directory+'-retired/source/package.json'));
+        assert(fs.existsSync(storage+'/'+transaction.directory+'/home.tgz'));
+        assert(!fs.existsSync(storage+'/'+transaction.directory+'/released'));
+    } else {
+        assert.deepStrictEqual(worker.run(cleanupPlans(inventory()),plans).map(row=>row.uid),[12204,12205,12206,12207]);
+    }
+    const checks = fs.readFileSync(storage+'/cleanup.jsonl','utf8').trim().split('\n').map(JSON.parse)
+        .filter(row=>row.event==='quota-clear-check' && row.uid===blocked);
+    assert.deepStrictEqual(checks.map(row=>row.passed),mode==='quota-delayed' ? [false,true] : [false,false,false]);
+    assert.strictEqual(events.filter(uid=>uid===blocked).length,1);
+    console.log('PASS '+mode);
     process.exit(0);
 }
 if (mode === 'counterpart-moved') {

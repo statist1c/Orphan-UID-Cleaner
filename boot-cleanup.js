@@ -45,6 +45,22 @@ function quota(uid, timeout) {
     return columns;
 }
 
+function verifyClearedQuota(uid, owned, previous, limits) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        if (attempt > 1) command('/bin/sleep', ['1'], {timeout:1500});
+        let observed = null, readError = null;
+        try { observed = quota(uid, 1000); }
+        catch (error) { readError = error.code || error.message; }
+        const passed = observed && observed[3] === owned && limits.every(index => observed[index] === 0);
+        log('quota-clear-check', {uid,attempt,expectedInodes:owned,previous,observed,readError,passed:!!passed});
+        if (passed) return attempt;
+    }
+    const error = new Error('Quota did not clear while staged files hold the UID');
+    error.code = 'QUOTA_VERIFICATION_PENDING';
+    error.uid = uid;
+    throw error;
+}
+
 function checkReferences(uid, homes) {
     if (!Array.isArray(homes)) homes = [homes];
     const inHome = target => homes.some(home => target === home || target.indexOf(home + '/') === 0);
@@ -532,9 +548,9 @@ function finishTransaction(transaction, recovering) {
         if (current && limits.some(i => current[i] !== 0)) {
             if (!owned) throw new Error('No staged files hold the UID');
             command('/usr/sbin/setquota', ['-u', String(uid), '0', '0', '0', '0', quotaPath]);
-            const cleared = quota(uid);
-            if (!cleared || cleared[3] !== owned || limits.some(i => cleared[i] !== 0)) {
-                throw new Error('Quota did not clear while staged files hold the UID');
+            if (verifyClearedQuota(uid, owned, current, limits) > 1) {
+                ensureUnclaimed(uid, manifest);
+                checkReferences(uid, roots.reduce((paths, entry) => paths.concat(entry.home, entry.retired), []));
             }
         }
         rows.reverse().forEach(({row,entry}) => {
@@ -851,7 +867,9 @@ function publishStatus(current) {
         return 'Eligibility check';
     };
     const recent = {at:current.at, outcome:current.outcome, released:current.run.released,
-        stopReason:current.run.stopReason, apps:current.apps.filter(app => app.released.length)
+        stopReason:current.run.stopReason === 'quota-verification-pending'
+            ? 'UID ' + current.run.pendingUid + ' · Quota verification pending' : current.run.stopReason,
+        apps:current.apps.filter(app => app.released.length)
             .map(app => ({app:app.app,uids:app.released}))};
     const apps = current.apps.filter(app => app.orphanedCount).map(app => ({
         app:app.app, orphaned:app.orphanedCount, ready:app.ready || 0, deferred:app.deferred || 0,
@@ -904,8 +922,10 @@ function run(plans, getPlans, report) {
             averages[phase] = Math.round(summary.successful.reduce((total,row) => total + row[phase],0) /
                 summary.successful.length);
         });
-        return {elapsedMs:Math.round(elapsed[0] * 1000 + elapsed[1] / 1e6), stopReason:summary.stopReason,
+        const result = {elapsedMs:Math.round(elapsed[0] * 1000 + elapsed[1] / 1e6), stopReason:summary.stopReason,
             attempted:summary.attempted, released:results.length, timedReleases:summary.successful.length, averageMs:averages};
+        if (summary.pendingUid !== undefined) result.pendingUid = summary.pendingUid;
+        return result;
     }
     try {
         execute(plans, getPlans, results, skips, summary);
@@ -914,7 +934,8 @@ function run(plans, getPlans, report) {
         log('finished', { released: results.map(row => row.uid), summary:runSummary });
         return results;
     } catch (error) {
-        summary.stopReason = 'error';
+        summary.stopReason = error.code === 'QUOTA_VERIFICATION_PENDING' ? 'quota-verification-pending' : 'error';
+        if (error.code === 'QUOTA_VERIFICATION_PENDING') summary.pendingUid = error.uid;
         const runSummary = conclusion();
         saveInventory(report, results, 'stopped', skips, runSummary);
         log('stopped', { reason: error.message, summary:runSummary });
