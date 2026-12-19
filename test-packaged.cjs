@@ -16,7 +16,7 @@ const appName = companion ? 'trigger_service' : 'x_call';
 const home = uid => root+'/oap_'+uid;
 const profile = '/var/opt/personal/test/oap';
 const profileHome = uid => profile+'/oap_'+uid;
-const hasProfile = ['profiles','profile-interrupt'].includes(mode);
+const hasProfile = ['profiles','profile-interrupt','counterpart-moved'].includes(mode);
 const create = p => fs.mkdirSync(p,{recursive:true});
 create(manager+'/data/apps');create(manager+'/security');create(base);create(path.dirname(storage));
 fs.writeFileSync(manager+'/security/uids.txt','');
@@ -99,7 +99,7 @@ cp.execFileSync = (file,args,options) => {
         assert(fs.readdirSync(root).some(n=>n.startsWith('.'+uid+'-')));
         const backup=fs.readdirSync(storage).find(n=>n.startsWith(uid+'-'));
         assert(fs.existsSync(path.join(storage,backup,'manifest.json')));
-        if(inject && ['interrupt','reassigned','partial','profile-interrupt','companion-interrupt'].includes(mode)) throw Error('Injected quota failure after staging');
+        if(inject && ['interrupt','reassigned','partial','profile-interrupt','companion-interrupt','counterpart-moved'].includes(mode)) throw Error('Injected quota failure after staging');
         events.push(uid);
         state.set(uid,[4,0,0,hasProfile || (companion && uid===12204) ? 2 : 1,0,0]);
         return Buffer.alloc(0);
@@ -258,6 +258,42 @@ if(mode==='logs') {
     assert(!fs.existsSync(previous));
     assert(fs.statSync(current).size<4096);
     console.log('PASS logs');
+    process.exit(0);
+}
+if (mode === 'counterpart-moved') {
+    assert.throws(()=>worker.run(cleanupPlans(inventory()),plans),/Injected quota failure/);
+    inject=false;
+    const transaction = JSON.parse(fs.readFileSync(storage+'/transaction.json'));
+    const retired = root+'/.'+transaction.directory+'-retired';
+    const retiredProfile = profile+'/.'+transaction.directory+'-1-retired';
+    fs.writeFileSync(manager+'/data/apps/'+appName+'.json',JSON.stringify({userId:newest}));
+    const updatedPlans = () => {
+        const fixture = inventory();
+        fixture.registry.set(appName,newest);
+        fixture.rows.forEach(row => { row.registered = row.uid === newest; });
+        return cleanupPlans(fixture,2);
+    };
+    const queue = '/var/opt/mgu-cleaner-status/manual-queue';
+    create(queue);
+    fs.writeFileSync(path.dirname(queue)+'/automatic-off','');
+    const enqueue = uid => {
+        const stat = fs.lstatSync(home(uid));
+        fs.writeFileSync(queue+'/1797170000000-0000000000000001.json',JSON.stringify([
+            {uid,app:appName,activeUid:newest,mtime:stat.mtime.getTime(),device:stat.dev,inode:stat.ino}
+        ]));
+    };
+    for (const uid of [12205,12206]) {
+        enqueue(uid);
+        assert.deepStrictEqual(worker.run([],updatedPlans).map(row=>row.uid),[uid]);
+        assert.deepStrictEqual(fs.readdirSync(queue),[]);
+        assert(fs.existsSync(retired) && fs.existsSync(retiredProfile));
+    }
+    assert(!fs.existsSync(storage+'/transaction.json'));
+    assert(fs.existsSync(storage+'/'+transaction.directory+'/paused-transaction.json'));
+    assert(fs.existsSync(storage+'/'+transaction.directory+'/home.tgz'));
+    assert(!fs.existsSync(storage+'/'+transaction.directory+'/released'));
+    assert(!events.includes(blocked));
+    console.log('PASS counterpart-moved');
     process.exit(0);
 }
 if(['interrupt','reassigned','partial','profile-interrupt','companion-interrupt'].includes(mode)) {

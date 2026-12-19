@@ -361,7 +361,11 @@ function ensureUnclaimed(uid, expected) {
         if (!Number.isSafeInteger(owner) || owner <= 0 || owner === uid) throw new Error('UID registered or registry invalid');
         if (name === expected.name + '.json' && owner === expected.activeUid) active = true;
     });
-    if (!active) throw new Error('Registered counterpart changed');
+    if (!active) {
+        const error = new Error('Registered counterpart changed');
+        error.code = 'COUNTERPART_MOVED';
+        throw error;
+    }
     const pkg = JSON.parse(fs.readFileSync(path.join(root, 'oap_' + expected.activeUid, 'source/package.json'), 'utf8'));
     if (pkg.name !== expected.name || pkg.mguLocalOnly === true) throw new Error('Registered counterpart changed');
 }
@@ -461,7 +465,17 @@ function finishTransaction(transaction, recovering) {
     const roots = transactionRoots(uid, transaction.directory, manifest);
     const owner = fs.lstatSync(path.join(root, 'oap_12201')).uid;
     const original = new Map(manifest.rows.map(row => [row.name, row]));
-    ensureUnclaimed(uid, manifest);
+    try { ensureUnclaimed(uid, manifest); }
+    catch (error) {
+        if (!recovering || error.code !== 'COUNTERPART_MOVED') throw error;
+        const paused = path.join(backup,'paused-transaction.json');
+        if (exists(paused)) throw new Error('Paused recovery record already exists');
+        fs.renameSync(transactionFile,paused);
+        sync(backup);
+        sync(storage);
+        log('transaction-paused',{uid,app:manifest.name,reason:error.message,backup:transaction.directory});
+        return null;
+    }
     let rows = [];
     let toStage = [];
     const anyRetired = roots.some(entry => exists(entry.retired));
@@ -641,6 +655,22 @@ function reclaim(candidate, refreshPlan, activeUid, timing) {
     return outcome;
 }
 
+function pausedRecoveries() {
+    const uids = new Set(), staged = new Set();
+    for (const directory of fs.readdirSync(storage).filter(name => /^\d+-[A-Za-z0-9]+$/.test(name))) {
+        const backup = path.join(storage,directory);
+        const record = path.join(backup,'paused-transaction.json');
+        if (!exists(record)) continue;
+        const transaction = JSON.parse(fs.readFileSync(record,'utf8'));
+        const manifest = JSON.parse(fs.readFileSync(path.join(backup,'manifest.json'),'utf8'));
+        if (transaction.directory !== directory || transaction.uid !== manifest.uid ||
+            Number(directory.split('-')[0]) !== manifest.uid) throw new Error('Invalid paused recovery record');
+        uids.add(manifest.uid);
+        transactionRoots(manifest.uid,directory,manifest).forEach(entry => staged.add(entry.retired));
+    }
+    return {uids,staged};
+}
+
 function execute(plans, getPlans, results, skips, summary) {
     if (fs.existsSync(transactionFile)) {
         const transaction = JSON.parse(fs.readFileSync(transactionFile, 'utf8'));
@@ -649,7 +679,10 @@ function execute(plans, getPlans, results, skips, summary) {
         const recovered = finishTransaction(transaction, true);
         if (recovered) results.push(recovered);
     }
-    if (fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) {
+    const paused = pausedRecoveries();
+    const unexpectedStaging = () => fs.readdirSync(root).some(name =>
+        /^\.\d+-.*-retired$/.test(name) && !paused.staged.has(path.join(root,name)));
+    if (unexpectedStaging()) {
         throw new Error('Interrupted cleanup requires inspection');
     }
     const deadline = Date.now() + 45000;
@@ -673,7 +706,7 @@ function execute(plans, getPlans, results, skips, summary) {
                 break;
             }
             const requested = batch.items[0];
-            const plan = getPlans().find(batch => batch.name === requested.app && batch.activeUid === requested.activeUid &&
+            const plan = !paused.uids.has(requested.uid) && getPlans().find(batch => batch.name === requested.app && batch.activeUid === requested.activeUid &&
                 batch.review.some(row => row.uid === requested.uid && row.mtime === requested.mtime));
             if (plan) {
                 const row = plan.review.find(item => item.uid === requested.uid);
@@ -700,7 +733,8 @@ function execute(plans, getPlans, results, skips, summary) {
                         log('manual-skipped', {uid:row.uid, reason:error.message});
                     }
                 } else log('manual-skipped',{uid:requested.uid,reason:'Home changed since confirmation'});
-            } else log('manual-skipped',{uid:requested.uid,reason:'Candidate no longer eligible'});
+            } else log('manual-skipped',{uid:requested.uid,reason:paused.uids.has(requested.uid) ?
+                'Interrupted recovery paused for inspection' : 'Candidate no longer eligible'});
             batch.items.shift();
             if (batch.items.length) writeRecord(batch.file,batch.items);
             else {
@@ -727,7 +761,7 @@ function execute(plans, getPlans, results, skips, summary) {
         source:carried.has(batch) ? 'carried-over' : 'current-scan', candidates:batch.review.length}))});
     writeRecord(pendingFile, pending);
     let attempted = 0;
-    const retry = new Set(manualUids);
+    const retry = new Set([...manualUids,...paused.uids]);
     while (pending.length) {
         const backlog = pending.reduce((total, batch) => total + batch.review.length, 0);
         const limit = Date.now() >= deadline ? 'time-budget' :
@@ -769,7 +803,7 @@ function execute(plans, getPlans, results, skips, summary) {
             } catch (error) {
                 const home = path.join(root, 'oap_' + candidate.uid);
                 if (fs.existsSync(transactionFile) || !fs.existsSync(home) ||
-                    fs.readdirSync(root).some(name => /^\.\d+-.*-retired$/.test(name))) throw error;
+                    unexpectedStaging()) throw error;
                 skips.set(candidate.uid, error.message);
                 log('skipped', { uid: candidate.uid, reason: error.message });
                 if (error.ownerDetails) log('ownership-diagnostic', diagnoseOwner(candidate.uid, error.ownerDetails));
