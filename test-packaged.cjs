@@ -402,4 +402,14 @@ if(hasProfile) {
     assert(!fs.existsSync(profileHome(12204)));
 }
 assert.strictEqual(fs.readlinkSync(home(newest)+'/source/certmgr.node'),'/usr/lib/certmgr.node');
+if (mode === 'success') {
+    const journal = path.join(storage,'release-events');
+    const records = fs.readdirSync(journal).map(name => {
+        const row = JSON.parse(fs.readFileSync(path.join(journal,name),'utf8'));
+        assert.strictEqual(name,row.id+'.json');
+        assert(row.boot && row.originBoot && Number.isFinite(Date.parse(row.at)));
+        return row.uid;
+    });
+    assert.deepStrictEqual(records.sort(),[12204,12205,12206,12207]);
+}
 console.log('PASS '+mode);

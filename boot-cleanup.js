@@ -111,6 +111,28 @@ function diagnoseOwner(uid, details, live = false) {
     delete report.dev;
     delete report.inode;
     report.uid = uid;
+    report.path = file;
+    report.expectedUid = uid;
+    report.conventionalGid = uid;
+    report.check = 'unexpected-owner';
+    report.expectedRegistryApps = [];
+    report.lastObservedRegistryApps = [];
+    report.expectedProcesses = [];
+    report.packageDirectoryExists = null;
+    report.expectedQuota = null;
+    try {
+        const baseline = JSON.parse(fs.readFileSync(path.join(storage,'telemetry-baseline.json'),'utf8'));
+        const sample = baseline.previous || baseline.current;
+        const registered = sample && sample.registered || {};
+        report.lastObservedRegistryBoot = sample && sample.boot || null;
+        report.lastObservedRegistryApps = Object.keys(registered).filter(app =>
+            registered[app] === uid || registered[app] === report.ownerUid);
+    } catch (error) { /* A historical sample may not exist. */ }
+    try {
+        report.packageDirectoryExists = fs.statSync(path.join(root,'oap_'+uid,'source')).isDirectory();
+    } catch (error) { if (error.code === 'ENOENT') report.packageDirectoryExists = false; }
+    try { report.expectedQuota = quota(uid,1000); } catch (error) {}
+
     report.account = null;
     report.registryApps = [];
     report.ownerProcesses = [];
@@ -155,6 +177,7 @@ function diagnoseOwner(uid, details, live = false) {
         fs.readdirSync(directory).filter(name => name.endsWith('.json')).forEach(name => {
             const info = JSON.parse(fs.readFileSync(path.join(directory,name),'utf8'));
             if (Number(info.userId) === report.ownerUid) report.registryApps.push(name.slice(0,-5));
+            if (Number(info.userId) === uid) report.expectedRegistryApps.push(name.slice(0,-5));
         });
     } catch (error) { incomplete('registry', error); }
     const maxMs = live ? 2500 : 1000;
@@ -172,6 +195,8 @@ function diagnoseOwner(uid, details, live = false) {
                 if (ids && ids[1].trim().split(/\s+/).includes(String(report.ownerUid)) && report.ownerProcesses.length < 20) {
                     report.ownerProcesses.push({pid:Number(pid), name});
                 }
+                if (ids && ids[1].trim().split(/\s+/).includes(String(uid)) && report.expectedProcesses.length < 20)
+                    report.expectedProcesses.push({pid:Number(pid),name});
                 const fds = fs.readdirSync(proc+'/fd');
                 for (const fd of fds) {
                     if (Date.now() >= deadline || checked >= maxFds) { incomplete('process-scan-budget'); break; }
@@ -179,7 +204,7 @@ function diagnoseOwner(uid, details, live = false) {
                     try {
                         const candidate = fs.statSync(proc+'/fd/'+fd);
                         if (candidate.dev === dev && candidate.ino === inode && report.references.length < 20) {
-                            report.references.push({pid:Number(pid),name,kind:'open'});
+                            report.references.push({pid:Number(pid),name,kind:'open',fd:Number(fd)});
                             break;
                         }
                     } catch (error) {
@@ -508,6 +533,16 @@ function finishTransaction(transaction, recovering) {
     if (quota(uid)) throw new Error('UID still held after cleanup');
     const marker = path.join(backup, 'released');
     if (!fs.existsSync(marker)) writeRecord(marker, hash);
+    const events = path.join(storage,'release-events');
+    try { fs.mkdirSync(events,0o700); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    sync(storage);
+    const id = path.basename(backup);
+    const eventFile = path.join(events,id+'.json');
+    if (!fs.existsSync(eventFile)) writeRecord(eventFile,{
+        id,uid,app:manifest.name,boot:bootId(),originBoot:transaction.boot || null,
+        at:new Date().toISOString(),recovered:recovering
+    });
     fs.unlinkSync(transactionFile);
     sync(storage);
     log(recovering ? 'resumed-and-released' : 'released', { uid, app: manifest.name });
@@ -661,6 +696,7 @@ function execute(plans, getPlans, results, skips, summary) {
                     } catch (error) {
                         if (fs.existsSync(transactionFile)) throw error;
                         skips.set(row.uid,error.message);
+                        if (error.ownerDetails) log('ownership-diagnostic', diagnoseOwner(row.uid,error.ownerDetails));
                         log('manual-skipped', {uid:row.uid, reason:error.message});
                     }
                 } else log('manual-skipped',{uid:requested.uid,reason:'Home changed since confirmation'});

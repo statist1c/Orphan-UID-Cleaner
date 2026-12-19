@@ -55,7 +55,7 @@ function changes(previous, current) {
     });
 }
 
-function registryTransitions(previous, current, tracked, uptimeSec) {
+function registryTransitions(previous, current, tracked, uptimeSec, boot) {
     const next = Object.assign(Object.create(null),tracked);
     if (!previous) return next;
     for (const app of Object.keys(previous)) {
@@ -63,7 +63,7 @@ function registryTransitions(previous, current, tracked, uptimeSec) {
         const newUid = current[app] || null;
         if (oldUid === newUid) continue;
         next[app] = {
-            app, oldUid, newUid, observedAtUptimeSec:uptimeSec,
+            app, oldUid, newUid, observedAtUptimeSec:uptimeSec, originBoot:boot,
             missingAtUptimeSec:newUid === null ? uptimeSec : null
         };
     }
@@ -79,9 +79,12 @@ function registryTransitions(previous, current, tracked, uptimeSec) {
 function captureStatus(boot) {
     try {
         const capture = read('/var/opt/sysmon-mainapp-capture/current/status.json');
-        if (!capture || capture.boot !== boot) return null;
-        const output = execFileSync('systemctl',['show','sysmon-mainapp-capture','oapcontroller',
+        if (!capture || capture.boot !== boot) return {state:'starting',received:false,
+            matchedStartupError:false,beforeAppController:null,oa01Messages:null,outcome:'not-observed'};
+        let output = '';
+        try { output = execFileSync('systemctl',['show','sysmon-mainapp-capture','oapcontroller',
             '-p','Id','-p','ExecMainStartTimestampMonotonic'],{encoding:'utf8',timeout:1500});
+        } catch (error) { /* Capture evidence remains available without service ordering. */ }
         const times = Object.create(null);
         for (const section of output.trim().split(/\n\s*\n/)) {
             const id = /^Id=(.+)$/m.exec(section);
@@ -92,8 +95,19 @@ function captureStatus(boot) {
         const controller = times['oapcontroller.service'];
         const beforeAppController = start && controller ? start < controller : null;
         return {state:capture.state, received:capture.bytes > 0, matchedStartupError:capture.retainedBytes > 0,
-            beforeAppController, oa01Messages:Number.isSafeInteger(capture.oa01Messages) ? capture.oa01Messages : null};
+            beforeAppController, oa01Messages:Number.isSafeInteger(capture.oa01Messages) ? capture.oa01Messages : null,
+            outcome:captureOutcome(capture), attempts:capture.attempts,
+            windowCompleted:typeof capture.windowCompleted === 'boolean' ? capture.windowCompleted : null};
     } catch (error) { return null; }
+}
+
+function captureOutcome(capture) {
+    if (capture.retainedBytes > 0) return 'startup-error-matched';
+    if (capture.interrupted) return 'interrupted';
+    if (capture.state !== 'finished') return 'in-progress';
+    if (!capture.bytes && capture.connectionFailed) return 'connection-failed';
+    if (!capture.bytes) return capture.lastError || capture.lastExit ? 'receiver-failed' : 'no-dlt-bytes';
+    return capture.oa01Messages ? 'oa01-no-startup-match' : 'dlt-without-oa01';
 }
 
 function installSnapshots(since, through) {
@@ -118,6 +132,14 @@ function privacy() {
                 const row = (latest.edits || []).find(item => item.id === id);
                 return {id,result:row && /^[a-z -]{1,40}$/i.test(row.result) ? row.result : 'unknown'};
             })};
+    } catch (error) { return null; }
+}
+
+function firmwareBuild() {
+    try {
+        const release = fs.readFileSync('/etc/os-release','utf8');
+        const match = /^BUILD_ID="?([a-zA-Z0-9._-]{1,80})"?$/m.exec(release);
+        return match ? match[1] : null;
     } catch (error) { return null; }
 }
 
@@ -155,7 +177,11 @@ function upload(endpoint, payload) {
             'Content-Length':Buffer.byteLength(payload)}}, response => {
             response.resume();
             if (response.statusCode >= 200 && response.statusCode < 300) resolve();
-            else reject(new Error('Reporting endpoint rejected request'));
+            else {
+                const error = new Error('Reporting endpoint rejected request');
+                error.statusCode = response.statusCode;
+                reject(error);
+            }
         });
         request.setTimeout(8000,() => request.destroy(new Error('Reporting request timed out')));
         request.on('error',reject);
@@ -163,18 +189,94 @@ function upload(endpoint, payload) {
     });
 }
 
+const outbox = path.join(state,'telemetry-outbox');
+const receipts = path.join(state,'release-events');
+
+function entries(directory) {
+    try { return fs.readdirSync(directory).filter(name => /^[a-zA-Z0-9-]+\.json$/.test(name)).sort(); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+}
+
+function persist(file,value) {
+    const next = file+'.next';
+    fs.writeFileSync(next,JSON.stringify(value),{mode:0o600});
+    const fd = fs.openSync(next,'r');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.renameSync(next,file);
+    const dir = fs.openSync(path.dirname(file),'r');
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+}
+
 let sending = false;
+async function drain(endpoint) {
+    if (sending) return;
+    const queued = entries(outbox).map(name => {
+        const file = path.join(outbox,name);
+        return {file,job:read(file)};
+    }).filter(row => row.job && row.job.endpoint === endpoint);
+    queued.sort((a,b) => a.job.queuedAt - b.job.queuedAt);
+    if (!queued.length) return;
+    const first = queued[0];
+    const {file,job} = first.job.phase === 'follow-up'
+        ? queued.find(row => row.job.boot === first.job.boot && row.job.phase === 'initial') || first : first;
+    sending = true;
+    try {
+        const uid = Number(fs.readFileSync('/var/opt/orphan-uid-cleaner/internet-uids','utf8').trim());
+        if (!Number.isInteger(uid) || uid < 59000 || uid > 59999)
+            throw new Error('Diagnostic uploader UID is unavailable');
+        await new Promise((resolve,reject) => {
+            const worker = execFile(process.execPath,[__filename,'--upload',endpoint],
+                {uid,gid:uid,env:{},timeout:12000}, error => error ? reject(error) : resolve());
+            worker.stdin.on('error', () => {});
+            worker.stdin.end(JSON.stringify(job.payload));
+        });
+        const markerFile = path.join(state,'telemetry-sent.json');
+        const marker = read(markerFile) || {boot:job.boot,phase:job.phase,fingerprint:job.fingerprint,uptimeSec:job.uptimeSec};
+        marker.eventIds = Array.from(new Set((marker.eventIds || []).concat(job.eventIds || [])));
+        persist(markerFile,marker);
+        fs.unlinkSync(file);
+    } catch (error) {
+        if (error.code !== 65) throw new Error('Diagnostic delivery failed');
+        const rejected = path.join(state,'telemetry-rejected');
+        try { fs.mkdirSync(rejected,0o700); }
+        catch (failure) { if (failure.code !== 'EEXIST') throw failure; }
+        persist(path.join(rejected,path.basename(file)),job);
+        fs.unlinkSync(file);
+    } finally { sending = false; }
+}
+
+function slotEvents(last,current,releaseEvents) {
+    if (!last || !last.states) return [];
+    const releases = new Set(releaseEvents.filter(event => event.boot === current.boot &&
+        Date.parse(event.at) > last.at && Date.parse(event.at) <= current.at).map(event => event.uid));
+    const owners = snapshot => new Map(Object.keys(snapshot.registered || {}).map(app => [snapshot.registered[app],app]));
+    const oldOwners = owners(last), newOwners = owners(current);
+    const result = [];
+    for (const uid of Object.keys(current.states)) {
+        const from = last.states[uid], to = current.states[uid];
+        if (!from) continue;
+        if (from === to && (to !== 'registered' || oldOwners.get(Number(uid)) === newOwners.get(Number(uid)))) continue;
+        const kind = from === to ? 'registered-reuse' : to === 'registered' ? 'registered' : to === 'held' ? 'held' :
+            releases.has(Number(uid)) ? 'cleaner-release-observed' : 'free-origin-unknown';
+        result.push({uid:Number(uid),from,to,kind});
+    }
+    return result;
+}
+
 async function collect(snapshot) {
     try { fs.mkdirSync(state,0o700); }
     catch (error) { if (error.code !== 'EEXIST') throw error; }
     const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
     const uptimeSec = Math.floor(parseFloat(fs.readFileSync('/proc/uptime','utf8')));
     const current = {boot, at:Date.now(), held:[],homes:Object.create(null),registered:Object.create(null),
-        counts:{free:0,held:0,registered:0}};
+        counts:{free:0,held:0,registered:0},states:Object.create(null)};
     const appName = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(value);
     snapshot.registry.forEach((uid,id) => { if (appName(id)) current.registered[id]=uid; });
     snapshot.slots.forEach(slot => {
+        if (!Object.prototype.hasOwnProperty.call(current.counts,slot.state) || current.states[slot.uid])
+            throw new Error('Invalid or duplicate inventory slot');
         current.counts[slot.state]++;
+        current.states[slot.uid] = slot.state;
         if (slot.state !== 'held') return;
         current.held.push(slot.uid);
         if (appName(slot.name)) current.homes[slot.uid]=slot.name;
@@ -194,11 +296,14 @@ async function collect(snapshot) {
             });
         }
     }
-    const transitions = registryTransitions(last && last.registered,current.registered,tracked,uptimeSec);
+    const transitions = registryTransitions(last && last.registered,current.registered,tracked,uptimeSec,boot);
+    const ledger = entries(receipts).map(name => read(path.join(receipts,name))).filter(Boolean);
+    const observed = slotEvents(last,current,ledger);
     const newlyHeld = changes(anchor,current);
     const seenHolds = Array.from(new Set((sameBoot && baseline.seenHolds || [])
         .concat((newlyHeld || []).map(row => row.uid))));
-    write('telemetry-baseline.json',{current,previous,anchor,transitions,seenHolds});
+    const activityEvents = (sameBoot && baseline.activityEvents || []).concat(observed).slice(-100);
+    persist(path.join(state,'telemetry-baseline.json'),{current,previous,anchor,transitions,seenHolds,activityEvents});
     const report = read(path.join(state,'uid-report.json'));
     const refusals = [];
     if (report && report.boot === boot) {
@@ -210,19 +315,27 @@ async function collect(snapshot) {
     const heldNow = new Set(current.held);
     const registry = Object.keys(transitions).sort().map(app => {
         const row = transitions[app];
-        return Object.assign({},row,{oldUidHeld:heldNow.has(row.oldUid)});
+        return Object.assign({},row,{oldUidHeld:heldNow.has(row.oldUid),oldUidState:current.states[row.oldUid] || 'unknown'});
     }).slice(0,50);
     const cleanup = report && report.boot === boot && report.run && Number.isInteger(report.run.released)
         ? {released:report.run.released} : null;
-    const sent = read(path.join(state,'telemetry-sent.json')) || {};
+    const savedMarker = read(path.join(state,'telemetry-sent.json')) || {};
+    const pending = entries(outbox).map(name => read(path.join(outbox,name))).filter(Boolean);
+    const sent = pending.find(row => row.boot === boot && row.phase === 'follow-up') ||
+        pending.find(row => row.boot === boot && row.phase === 'initial') || savedMarker;
     const previousSent = sent.boot === boot ? sent : null;
     const capture = captureStatus(boot);
+    const bootEvents = ledger.filter(event => event.boot === boot);
+    const reported = new Set(savedMarker.eventIds || []);
+    pending.forEach(row => (row.eventIds || []).forEach(id => reported.add(id)));
+    const reportEvents = ledger.filter(event => !reported.has(event.id))
+        .sort((a,b) => a.at.localeCompare(b.at)).slice(0,32);
     const unresolved = Object.keys(transitions).some(app => transitions[app].newUid === null);
     const afterInitial = previousSent && Number.isInteger(previousSent.uptimeSec)
         ? uptimeSec - previousSent.uptimeSec : 600;
     const settling = previousSent && afterInitial < 600 &&
         (unresolved || afterInitial < 60 || (capture && capture.state !== 'finished'));
-    const fingerprint = JSON.stringify([registry,newlyHeld,refusals,current.counts,seenHolds,cleanup,capture]);
+    const fingerprint = JSON.stringify([registry,newlyHeld,refusals,current.counts,seenHolds,cleanup,capture,activityEvents,bootEvents.length]);
     const payload = {schema:2,boot,previousBoot:previous ? previous.boot : null,
         phase:previousSent ? 'follow-up' : 'initial', observedAtUptimeSec:uptimeSec,
         baseline:anchor ? !anchor.counts ? 'legacy' : anchor.boot === boot ? 'same-boot' : 'complete' : 'missing',
@@ -230,6 +343,17 @@ async function collect(snapshot) {
         activity:{bootChanged:previous ? previous.boot !== boot : null,
             installSnapshots:installSnapshots(anchor && anchor.at,current.at),cleanup},
         capture,registry,
+        reportId:boot+(previousSent ? '-follow-up' : '-initial'),
+        totalPool:snapshot.slots.length,
+        cleanerVersion:require('./component.json').version,
+        firmwareBuild:firmwareBuild(),
+        slotEvents:activityEvents.slice(-50),
+        releaseAccounting:{
+            perReport:reportEvents.length,
+            bootTotal:bootEvents.length,
+            cumulative:ledger.length,
+            events:reportEvents
+        },
         summary:previousSent ? 'settled' : 'early',
         slotChanges:{newlyHeld:anchor ? seenHolds.length : null,released:cleanup ? cleanup.released : null,
             netFree:anchor && anchor.counts ? current.counts.free-anchor.counts.free : null},
@@ -241,29 +365,35 @@ async function collect(snapshot) {
     const trusted = metadata && metadata.isFile() && metadata.uid === 0 && !(metadata.mode & 0o022);
     const settings = !metadata ? defaultSettings : trusted ? read(config) : null;
     write('diagnostic-export.json',payload);
-    if (!settings || settings.enabled !== true || typeof settings.endpoint !== 'string' || sending || settling ||
-        (previousSent && (previousSent.phase !== 'initial' || (previousSent.fingerprint === fingerprint && !unresolved))) ||
-        !(registry.length || refusals.length || newlyHeld && newlyHeld.length || previousSent && seenHolds.length)) return;
-    const suffix = settings.vinSuffix || vehicleSuffix();
-    if (typeof suffix === 'string' && suffix.length === 7 && /^[A-HJ-NPR-Z0-9]+$/.test(suffix))
-        payload.vinSuffix = suffix;
-    sending = true;
-    try {
-        const uid = Number(fs.readFileSync('/var/opt/orphan-uid-cleaner/internet-uids','utf8').trim());
-        if (!Number.isInteger(uid) || uid < 59000 || uid > 59999)
-            throw new Error('Diagnostic uploader UID is unavailable');
-        await new Promise((resolve,reject) => {
-            const worker = execFile(process.execPath,[__filename,'--upload',settings.endpoint],
-                {uid,gid:uid,env:{},timeout:12000}, error => error ? reject(new Error('Diagnostic delivery failed')) : resolve());
-            worker.stdin.on('error', () => {});
-            worker.stdin.end(JSON.stringify(payload));
-        });
-        write('telemetry-sent.json',{boot,phase:payload.phase,fingerprint,uptimeSec});
-    } finally { sending = false; }
+    if (!settings || settings.enabled !== true || typeof settings.endpoint !== 'string') return;
+    const eligible = !settling &&
+        (!previousSent || previousSent.phase === 'initial' && (previousSent.fingerprint !== fingerprint || unresolved || reportEvents.length)) &&
+        (registry.length || refusals.length || (newlyHeld && newlyHeld.length) || activityEvents.length ||
+            reportEvents.length);
+    if (eligible) {
+        try { fs.mkdirSync(outbox,0o700); }
+        catch (error) { if (error.code !== 'EEXIST') throw error; }
+        if (entries(outbox).length >= 256) {
+            await drain(settings.endpoint);
+            return;
+        }
+        const suffix = settings.vinSuffix || vehicleSuffix();
+        if (typeof suffix === 'string' && suffix.length === 7 && /^[A-HJ-NPR-Z0-9]+$/.test(suffix))
+            payload.vinSuffix = suffix;
+        const file = path.join(outbox,payload.reportId+'.json');
+        const eventIds = reportEvents.map(event => event.id);
+        const marker = {boot,phase:payload.phase,fingerprint,uptimeSec};
+        persist(file,Object.assign({endpoint:settings.endpoint,payload,queuedAt:Date.now(),eventIds},marker));
+        marker.eventIds = Array.from(reported).concat(eventIds);
+        persist(path.join(state,'telemetry-sent.json'),marker);
+    }
+    await drain(settings.endpoint);
 }
 
 if (require.main === module && process.argv[2] === '--upload') {
-    upload(process.argv[3],fs.readFileSync(0,'utf8')).catch(() => { process.exitCode = 1; });
+    upload(process.argv[3],fs.readFileSync(0,'utf8')).catch(error => {
+        process.exitCode = [400,409,413,415].includes(error.statusCode) ? 65 : 1;
+    });
 }
 
-module.exports = {changes,collect,reasonCode,vehicleSuffix,registryTransitions};
+module.exports = {changes,collect,reasonCode,vehicleSuffix,registryTransitions,slotEvents,captureOutcome};

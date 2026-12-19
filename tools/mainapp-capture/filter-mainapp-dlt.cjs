@@ -8,29 +8,30 @@ const sensitive = /token|password|credential|secret|bearer|authorization|cookie/
 const vehicleId = /\b[A-HJ-NPR-Z0-9]{17}\b/g;
 
 function filterMainAppDlt(onMainAppMessage) {
-    let line = '', overflow = false, saved = 0;
+    let carry = '', overflow = false, saved = 0;
     function consume(chunk, output) {
-        for (const character of chunk) {
-            if (character === '\n') {
-                const isMainApp = !overflow && /\bOA01\b/.test(line);
-                if (isMainApp && onMainAppMessage) onMainAppMessage();
-                if (isMainApp && startupMessage.test(line) && !sensitive.test(line)) {
-                    const result = line.replace(vehicleId, '[vehicle-id]').trim().slice(0, 1000) + '\n';
-                    const bytes = Buffer.byteLength(result);
-                    if (saved + bytes <= MAX_CAPTURE_BYTES) {
-                        output.push(result);
-                        saved += bytes;
+        const lines = chunk.split('\n');
+        const tail = lines.pop();
+        for (const part of lines) {
+            if (!overflow && carry.length + part.length <= MAX_LINE) {
+                const line = carry + part;
+                if (/\bOA01\b/.test(line)) {
+                    const safe = sensitive.test(line) ? null : line.replace(vehicleId,'[vehicle-id]').trim().slice(0,1000);
+                    if (onMainAppMessage) onMainAppMessage(safe);
+                    if (safe && startupMessage.test(line)) {
+                        const bytes = Buffer.byteLength(safe) + 1;
+                        if (saved + bytes <= MAX_CAPTURE_BYTES) {
+                            output.push(safe+'\n');
+                            saved += bytes;
+                        }
                     }
                 }
-                line = '';
-                overflow = false;
-            } else if (!overflow) {
-                if (line.length >= MAX_LINE) {
-                    line = '';
-                    overflow = true;
-                } else line += character;
             }
+            carry = '';
+            overflow = false;
         }
+        if (!overflow && carry.length + tail.length <= MAX_LINE) carry += tail;
+        else { carry = ''; overflow = true; }
     }
     const decoder = new (require('string_decoder').StringDecoder)('utf8');
     return new Transform({
