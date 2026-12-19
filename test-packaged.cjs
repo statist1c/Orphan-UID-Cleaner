@@ -196,7 +196,7 @@ if(mode==='priority') {
     console.log('PASS priority');
     process.exit(0);
 }
-if (mode === 'manual-batch') {
+if (mode === 'manual-batch' || mode === 'manual-cross-boot') {
     const shared = '/var/opt/mgu-cleaner-status';
     const queue = shared+'/manual-queue';
     create(queue);
@@ -205,6 +205,23 @@ if (mode === 'manual-batch') {
         const stat = fs.lstatSync(home(uid));
         return {uid,app:appName,activeUid:12203,mtime:stat.mtime.getTime(),device:stat.dev,inode:stat.ino};
     };
+    if (mode === 'manual-cross-boot') {
+        const identity = require(source+'/manual-identity');
+        const queued = [blocked,blocked+1,blocked+2].map(uid=> {
+            const row = request(uid);
+            row.identity = identity.capture(home(uid),fs.lstatSync(home(uid)));
+            row.device = -1;
+            if (uid !== blocked+1) row.identity.boot = '00000000-0000-4000-8000-000000000001';
+            return row;
+        });
+        fs.writeFileSync(home(blocked+2)+'/source/package.json',JSON.stringify({name:appName,version:'2'}));
+        fs.writeFileSync(queue+'/1797170000000-0000000000000001.json',JSON.stringify(queued));
+        assert.deepStrictEqual(worker.run(cleanupPlans(inventory()),plans).map(row=>row.uid),[blocked]);
+        assert(fs.existsSync(home(blocked+1)) && fs.existsSync(home(blocked+2)));
+        assert.deepStrictEqual(fs.readdirSync(queue),[]);
+        console.log('PASS manual-cross-boot');
+        process.exit(0);
+    }
     fs.writeFileSync(queue+'/1797170000000-0000000000000001.json',JSON.stringify([request(blocked)]));
     fs.writeFileSync(queue+'/1797170000001-0000000000000002.json',JSON.stringify([
         Object.assign(request(blocked+1),{inode:-1}),request(blocked+2)

@@ -64,7 +64,9 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source to get **Orphan UID Cleaner 0.4.18** and the optional **System Monitor MainApp Capture 0.1.3**. After installing or updating the Cleaner, use the Store’s restart prompt while parked. For USB installation, place the packages and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source to get **Orphan UID Cleaner 0.4.19** and the optional **System Monitor MainApp Capture 0.1.3**. After installing or updating the Cleaner, use the Store’s restart prompt while parked. For USB installation, place the packages and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+
+Cleaner 0.4.19 and Maintenance Tool 0.4.6 verify newly queued homes across reboot using the mount, inode, timestamps, owner, mode and package fingerprint. A changed filesystem device number alone is accepted only across boots when that evidence still matches. Requests created with older Maintenance Tool versions retain their original checks.
 
 A batch is queued at five copies and can continue on a later startup if it reaches its time budget. For each app, the cleaner retains only the backup of the newest successfully freed orphan by home modification time. It checks that backup's SHA-256 before deleting earlier completed backups. Incomplete archives and all backups created outside this tool stay untouched. Tool backups live under `/var/opt/orphan-uid-cleaner/recovery`.
 

@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
+const manualIdentity = require('./manual-identity');
 
 const storage = '/var/opt/orphan-uid-cleaner/recovery';
 const root = '/var/opt/public/oap';
@@ -688,12 +689,16 @@ function pausedRecoveries() {
 }
 
 function execute(plans, getPlans, results, skips, summary) {
+    let recoveredUid = null;
     if (fs.existsSync(transactionFile)) {
         const transaction = JSON.parse(fs.readFileSync(transactionFile, 'utf8'));
         log('transaction-resume', {uid:transaction.uid, originBoot:transaction.boot || null,
             originRunId:transaction.runId || null});
         const recovered = finishTransaction(transaction, true);
-        if (recovered) results.push(recovered);
+        if (recovered) {
+            results.push(recovered);
+            recoveredUid = recovered.uid;
+        }
     }
     const paused = pausedRecoveries();
     const unexpectedStaging = () => fs.readdirSync(root).some(name =>
@@ -722,16 +727,25 @@ function execute(plans, getPlans, results, skips, summary) {
                 break;
             }
             const requested = batch.items[0];
-            const plan = !paused.uids.has(requested.uid) && getPlans().find(batch => batch.name === requested.app && batch.activeUid === requested.activeUid &&
+            const plan = requested.uid !== recoveredUid && !paused.uids.has(requested.uid) && getPlans().find(batch => batch.name === requested.app && batch.activeUid === requested.activeUid &&
                 batch.review.some(row => row.uid === requested.uid && row.mtime === requested.mtime));
             if (plan) {
                 const row = plan.review.find(item => item.uid === requested.uid);
+                let identityMismatch;
                 const stillEligible = () => {
                     let stat;
-                    try { stat = fs.lstatSync(path.join(root,'oap_'+row.uid)); }
+                    const directory = path.join(root,'oap_'+row.uid);
+                    let observed = null;
+                    try {
+                        stat = fs.lstatSync(directory);
+                        if (requested.identity) observed = manualIdentity.capture(directory,stat);
+                    }
                     catch (error) { if (error.code === 'ENOENT') return false; throw error; }
-                    return stat.isDirectory() && stat.ino === requested.inode && stat.dev === requested.device &&
-                        stat.mtime.getTime() === requested.mtime && getPlans().some(batch =>
+                    const matches = manualIdentity.matches(requested,stat,observed);
+                    if (!matches) identityMismatch = {deviceChanged:stat.dev !== requested.device,
+                        inodeChanged:stat.ino !== requested.inode,mtimeChanged:stat.mtime.getTime() !== requested.mtime,
+                        fingerprintChanged:!!requested.identity && (!observed || observed.packageHash !== requested.identity.packageHash)};
+                    return matches && getPlans().some(batch =>
                             batch.activeUid === requested.activeUid && batch.name === requested.app &&
                             batch.review.some(item => item.uid === row.uid && item.mtime === requested.mtime));
                 };
@@ -748,8 +762,9 @@ function execute(plans, getPlans, results, skips, summary) {
                         if (error.ownerDetails) log('ownership-diagnostic', diagnoseOwner(row.uid,error.ownerDetails));
                         log('manual-skipped', {uid:row.uid, reason:error.message});
                     }
-                } else log('manual-skipped',{uid:requested.uid,reason:'Home changed since confirmation'});
-            } else log('manual-skipped',{uid:requested.uid,reason:paused.uids.has(requested.uid) ?
+                } else log('manual-skipped',{uid:requested.uid,reason:'Home changed since confirmation',identityMismatch});
+            } else if (requested.uid === recoveredUid) log('manual-released',{uid:requested.uid,app:requested.app});
+            else log('manual-skipped',{uid:requested.uid,reason:paused.uids.has(requested.uid) ?
                 'Interrupted recovery paused for inspection' : 'Candidate no longer eligible'});
             batch.items.shift();
             if (batch.items.length) writeRecord(batch.file,batch.items);
