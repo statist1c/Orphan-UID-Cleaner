@@ -1,6 +1,6 @@
 # Orphan UID Cleaner
 
-> **Verified on BMW iDrive 7.** Owners have confirmed MGU Store installation with zero free app UIDs, successful UID recovery at startup, and delivery of diagnostic reports from two head units. [On-car reports](https://github.com/statist1c/Orphan-UID-Cleaner/issues/1)
+> **Car-tested and working on a 2019 BMW 530e with iDrive 7.** On-car testing verified startup UID recovery and diagnostic reporting. Owners have also confirmed MGU Store installation with zero free app UIDs. The current Store package targets iDrive 7. We’re looking for iDrive 8 testers to validate compatibility. [On-car reports](https://github.com/statist1c/Orphan-UID-Cleaner/issues/1)
 
 **Control the Cleaner from System Monitor.** Install [System Monitor](https://github.com/statist1c/idrive7-system-monitor) from MGU Store along with its required **System Monitor Maintenance Tool**, then open **Maintenance → Orphan UID Cleaner**. Use **Automatic Cleanup** and **Reporting** to switch each feature on or off. The right panel shows recent cleanup runs and their results. Diagnostic uploads to greenxhome.org default to on, and saved settings carry forward. [What gets sent](#between-boot-diagnostics-and-reporting)
 
@@ -44,7 +44,9 @@ The service sends the compact JSON report only when it observes a new hold or a 
 
 Starting in version 0.4.13, the expanded report includes observed registry disappearances and reappearances, before and after UID counts, and whether the baseline came from a previous boot. It also includes boot uptime, observed install snapshots, the Cleaner release count for that boot, and the optional MainApp capture status. The capture status says whether the pilot started before the app controller, received DLT traffic, and retained a matching startup error. Startup ordering is unknown when timestamps are unavailable. Registry sampling can miss changes that occur between observations.
 
-The diagnostic pilot tracks verified releases across reboots and queues reports when the network is unavailable. Reports distinguish Cleaner releases from UID inventory changes whose cause is unknown. The updated receiver preserves these fields. The optional MainApp Capture 0.1.3 pilot records whether DLT delivered bytes or OA01 messages, whether a startup error matched, and whether the startup window was interrupted. Raw DLT, file paths and detailed ownership diagnostics stay local.
+The diagnostic pilot tracks verified releases across reboots and queues reports when the network is unavailable. Reports distinguish Cleaner releases from UID inventory changes whose cause is unknown. The updated receiver preserves these fields. The optional **System Monitor MainApp Capture 0.1.4** records when DLT first delivered data, whether it received OA01 messages, whether a startup error matched, and whether the startup window was interrupted. Raw DLT, file paths and detailed ownership diagnostics stay local.
+
+**MainApp Capture is car-tested and working on a 2019 BMW 530e with iDrive 7.** On-car testing verified DLT reception and startup timing. The current Store package targets iDrive 7. iDrive 8 startup and DLT coverage need vehicle testing.
 
 Since 0.4.17, if a verified interrupted cleanup can no longer find the original registered counterpart, the Cleaner pauses that transaction for inspection and continues with unrelated eligible requests. The staged data and archive are retained. The paused UID is excluded from further cleanup, and a UID claimed by any current registry entry still blocks recovery.
 
