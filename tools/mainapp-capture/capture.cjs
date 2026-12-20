@@ -76,7 +76,10 @@ function listen() {
             status.connectionFailed = true;
     });
     child.stdout.on('data', chunk => {
-        if (!status.bytes) status.firstByteAt = new Date().toISOString();
+        if (!status.bytes) {
+            status.firstByteAt = new Date().toISOString();
+            status.firstByteUptimeSec = Math.floor(parseFloat(fs.readFileSync('/proc/uptime','utf8')));
+        }
         status.bytes += chunk.length;
         if (!status.ended) status.state = 'receiving';
         filtered.write(chunk);

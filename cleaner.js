@@ -40,11 +40,12 @@ function inventory() {
     const rows = [], slots = [];
     for (let uid = min; uid <= max; uid++) {
         const home = path.join(root, 'oap_' + uid);
-        const slot = {uid, state: references.has(uid) ? 'registered' :
+        const slot = {uid, quotaPresent:held.has(uid), homePresent:false, state: references.has(uid) ? 'registered' :
             held.has(uid) || reserved.has(uid) ? 'held' : 'free'};
         slots.push(slot);
         try {
             const stat = fs.lstatSync(home);
+            slot.homePresent = true;
             if (slot.state === 'free') slot.state = 'held';
             if (!stat.isDirectory() || fs.realpathSync(home) !== home) continue;
             const source = path.join(home, 'source');

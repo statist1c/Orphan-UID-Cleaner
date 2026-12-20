@@ -5,6 +5,7 @@ const https = require('https');
 const dns = require('dns');
 const {execFile,execFileSync} = require('child_process');
 const path = require('path');
+const crypto = require('crypto');
 const {URL} = require('url');
 const state = '/var/opt/orphan-uid-cleaner/recovery';
 const config = '/var/opt/orphan-uid-cleaner/reporting.json';
@@ -97,8 +98,96 @@ function captureStatus(boot) {
         return {state:capture.state, received:capture.bytes > 0, matchedStartupError:capture.retainedBytes > 0,
             beforeAppController, oa01Messages:Number.isSafeInteger(capture.oa01Messages) ? capture.oa01Messages : null,
             outcome:captureOutcome(capture), attempts:capture.attempts,
+            failure:capture.lastError ? 'receiver-start' : capture.connectionFailed ? 'connection' :
+                capture.lastExit ? 'receiver-exit' : null,
+            receiverExitCode:Number.isSafeInteger(capture.lastExit) ? capture.lastExit : null,
+            firstByteUptimeSec:capture.firstByteUptimeSec,
             windowCompleted:typeof capture.windowCompleted === 'boolean' ? capture.windowCompleted : null};
     } catch (error) { return null; }
+}
+
+function tailRows(file, limit) {
+    let fd;
+    try {
+        fd = fs.openSync(file,'r');
+        const size = fs.fstatSync(fd).size;
+        const offset = Math.max(0,size-limit);
+        const buffer = Buffer.alloc(size-offset);
+        const bytes = fs.readSync(fd,buffer,0,buffer.length,offset);
+        const lines = buffer.toString('utf8',0,bytes).split('\n');
+        if (offset) lines.shift();
+        return lines.map(line => {
+            try { return JSON.parse(line); } catch (error) { return null; }
+        }).filter(Boolean);
+    } catch (error) { return []; }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+function bootEvidence(rows,boot,since,until,app) {
+    const kinds = new Set(['install','update','uninstall','remove','rollback']);
+    const phases = new Set(['prepared','homes_moving','launch_confirmed','committed','failed','rollback']);
+    return rows.filter(row => row.bootId === boot && Date.parse(row.utc) >= since && Date.parse(row.utc) <= until)
+        .map(row => {
+            const inflight = row.inflight;
+            if (row.event === 'deploy-context' && inflight && inflight.id === app &&
+                kinds.has(inflight.action) && phases.has(inflight.phase))
+                return {kind:inflight.action,phase:inflight.phase,at:row.utc};
+            if (row.event === 'deploy-context' && inflight && inflight.id === app)
+                return {kind:'deploy-transaction',phase:'in-flight',at:row.utc};
+            if (row.event === 'registry-change' && row.app === app)
+                return {kind:'registry-observation',phase:row.after && row.after.uid ? 'present' : 'absent',at:row.utc};
+            if (row.event === 'mainapp-startup-error' && row.app === app)
+                return {kind:'mainapp-startup-error',phase:'failed',at:row.utc};
+            return null;
+        }).filter(Boolean).slice(-8);
+}
+
+function mainAppEvidence(boot, status) {
+    if (!status || status.boot !== boot) return [];
+    try {
+        return fs.readFileSync('/var/opt/sysmon-mainapp-capture/current/mainapp.log','utf8').split('\n')
+            .map(line => {
+                const utc = line.slice(0,24);
+                if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(utc) ||
+                    Date.parse(utc) < Date.parse(status.started)) return null;
+                const match = /App::init\s+([a-zA-Z0-9_-]{1,80})\b.*failed due to/.exec(line) ||
+                    /AppRegistry::_initAppsFromStorage.*appId\s+([a-zA-Z0-9_-]{1,80})\b.*Ignoring App/.exec(line);
+                return match ? {bootId:boot,utc,event:'mainapp-startup-error',app:match[1]} : null;
+            }).filter(Boolean).slice(-20);
+    } catch (error) { return []; }
+}
+
+function updateIncidents(saved, previous, current, coverage, timeline, originCapture) {
+    const incidents = saved.slice();
+    if (!previous) return incidents;
+    const names = new Set(Object.keys(previous.registered).concat(incidents.filter(row => row.newUid === null).map(row => row.app)));
+    for (const app of names) {
+        const prior = previous.registered[app], next = current.registered[app] || null;
+        const open = incidents.find(row => row.app === app && row.newUid === null);
+        if (open && next !== null) {
+            open.newUid = next;
+            open.resolvedBoot = current.boot;
+            open.resolvedUptimeSec = current.uptimeSec;
+            open.resolvedOldSlot = coverage[open.oldUid] || null;
+            open.resolutionContext = timeline(open.app);
+            open.revision = 2;
+        } else if (!open && prior && prior !== next && coverage[prior]) {
+            const id = crypto.createHash('sha256').update(JSON.stringify([current.boot,current.uptimeSec,app,prior])).digest('hex').slice(0,24);
+            incidents.push({id,revision:1,app,oldUid:prior,newUid:next,originBoot:current.boot,
+                firstObservedUptimeSec:current.uptimeSec,oldSlot:coverage[prior],context:timeline(app),originCapture,
+                resolvedBoot:next === null ? null : current.boot,
+                resolvedUptimeSec:next === null ? null : current.uptimeSec});
+        }
+    }
+    return incidents.slice(-128);
+}
+
+function refusalEvidence(row) {
+    if (!row || !Number.isInteger(row.ownerUid) || !Number.isInteger(row.ownerGid) ||
+        row.ownerUid < 0 || row.ownerGid < 0 || row.ownerUid > 2147483647 || row.ownerGid > 2147483647 ||
+        !['file','directory','symlink','other'].includes(row.type)) return null;
+    return {ownerUid:row.ownerUid,ownerGid:row.ownerGid,fileType:row.type,
+        ownerRegistered:Array.isArray(row.registryApps) && row.registryApps.length > 0};
 }
 
 function captureOutcome(capture) {
@@ -268,15 +357,18 @@ async function collect(snapshot) {
     catch (error) { if (error.code !== 'EEXIST') throw error; }
     const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
     const uptimeSec = Math.floor(parseFloat(fs.readFileSync('/proc/uptime','utf8')));
-    const current = {boot, at:Date.now(), held:[],homes:Object.create(null),registered:Object.create(null),
+    const current = {boot, uptimeSec, at:Date.now(), held:[],homes:Object.create(null),registered:Object.create(null),
         counts:{free:0,held:0,registered:0},states:Object.create(null)};
     const appName = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(value);
     snapshot.registry.forEach((uid,id) => { if (appName(id)) current.registered[id]=uid; });
+    const coverage = Object.create(null);
     snapshot.slots.forEach(slot => {
         if (!Object.prototype.hasOwnProperty.call(current.counts,slot.state) || current.states[slot.uid])
             throw new Error('Invalid or duplicate inventory slot');
         current.counts[slot.state]++;
         current.states[slot.uid] = slot.state;
+        coverage[slot.uid] = {state:slot.state,home:typeof slot.homePresent === 'boolean' ? slot.homePresent : null,
+            quota:typeof slot.quotaPresent === 'boolean' ? slot.quotaPresent : null};
         if (slot.state !== 'held') return;
         current.held.push(slot.uid);
         if (appName(slot.name)) current.homes[slot.uid]=slot.name;
@@ -303,7 +395,27 @@ async function collect(snapshot) {
     const seenHolds = Array.from(new Set((sameBoot && baseline.seenHolds || [])
         .concat((newlyHeld || []).map(row => row.uid))));
     const activityEvents = (sameBoot && baseline.activityEvents || []).concat(observed).slice(-100);
-    persist(path.join(state,'telemetry-baseline.json'),{current,previous,anchor,transitions,seenHolds,activityEvents});
+    const trace = tailRows('/var/opt/mgu-uid-trace/events.jsonl',128*1024);
+    let localCapture;
+    try { localCapture = read('/var/opt/sysmon-mainapp-capture/current/status.json'); }
+    catch (error) { /* A missing capture sample leaves its evidence unavailable. */ }
+    trace.push(...mainAppEvidence(boot,localCapture));
+    let deploy;
+    try { deploy = read('/var/opt/mgu-deploy/state.json'); }
+    catch (error) { /* A concurrent deploy write can leave this sample without context. */ }
+    if (deploy && deploy.inflight && deploy.inflight.boot === boot)
+        trace.push({event:'deploy-context',bootId:boot,utc:new Date(current.at).toISOString(),inflight:deploy.inflight});
+    const timeline = app => bootEvidence(trace,boot,current.at-180000,current.at,app);
+    const savedIncidents = baseline && baseline.incidents || [];
+    const originCapture = localCapture && localCapture.boot === boot ? {
+        firstByteUptimeSec:localCapture.firstByteUptimeSec,
+        received:localCapture.bytes > 0,
+        outcome:captureOutcome(localCapture)
+    } : null;
+    const incidents = updateIncidents(savedIncidents,last,current,coverage,timeline,originCapture);
+    const queuedIncidentKeys = baseline && baseline.queuedIncidentKeys || [];
+    persist(path.join(state,'telemetry-baseline.json'),{current,previous,anchor,transitions,seenHolds,activityEvents,
+        incidents,queuedIncidentKeys});
     const report = read(path.join(state,'uid-report.json'));
     const refusals = [];
     if (report && report.boot === boot) {
@@ -312,6 +424,17 @@ async function collect(snapshot) {
                 refusals.push({app:appName(group.app) ? group.app : null,uid:row.uid,reason:reasonCode(row.reason),detail:refusalDetail(row.reason)});
         }));
     }
+    const cleanupLog = tailRows(path.join(state,'cleanup.jsonl'),128*1024);
+    cleanupLog.filter(row => row.boot === boot && row.event === 'ownership-diagnostic').forEach(row => {
+        const evidence = refusalEvidence(row);
+        if (!evidence || !Number.isSafeInteger(row.uid)) return;
+        let refusal = refusals.find(item => item.uid === row.uid && item.reason === 'unexpected-owner');
+        if (!refusal) {
+            refusal = {uid:row.uid,app:current.homes[row.uid] || null,reason:'unexpected-owner',detail:'unexpected-owner'};
+            refusals.push(refusal);
+        }
+        refusal.evidence = evidence;
+    });
     const heldNow = new Set(current.held);
     const registry = Object.keys(transitions).sort().map(app => {
         const row = transitions[app];
@@ -366,11 +489,14 @@ async function collect(snapshot) {
     const settings = !metadata ? defaultSettings : trusted ? read(config) : null;
     write('diagnostic-export.json',payload);
     if (!settings || settings.enabled !== true || typeof settings.endpoint !== 'string') return;
+    const existingIncidents = new Set((baseline && baseline.queuedIncidentKeys || [])
+        .concat(pending.map(row => row.incidentKey).filter(Boolean)));
+    const incident = incidents.find(row => !existingIncidents.has(row.id+'-'+row.revision));
     const eligible = !settling &&
         (!previousSent || previousSent.phase === 'initial' && (previousSent.fingerprint !== fingerprint || unresolved || reportEvents.length)) &&
         (registry.length || refusals.length || (newlyHeld && newlyHeld.length) || activityEvents.length ||
             reportEvents.length);
-    if (eligible) {
+    if (eligible || incident) {
         try { fs.mkdirSync(outbox,0o700); }
         catch (error) { if (error.code !== 'EEXIST') throw error; }
         if (entries(outbox).length >= 256) {
@@ -380,6 +506,25 @@ async function collect(snapshot) {
         const suffix = settings.vinSuffix || vehicleSuffix();
         if (typeof suffix === 'string' && suffix.length === 7 && /^[A-HJ-NPR-Z0-9]+$/.test(suffix))
             payload.vinSuffix = suffix;
+        if (!eligible) {
+            const incidentKey = incident.id+'-'+incident.revision;
+            payload.phase = 'incident';
+            payload.summary = null;
+            payload.reportId = boot+'-incident-'+incidentKey;
+            payload.incident = incident;
+            payload.registry = [];
+            payload.slotEvents = [];
+            payload.newlyHeld = null;
+            payload.newlyHeldCount = null;
+            payload.releaseAccounting = {perReport:0,bootTotal:bootEvents.length,cumulative:ledger.length,events:[]};
+            persist(path.join(outbox,payload.reportId+'.json'),{endpoint:settings.endpoint,payload,boot,
+                phase:payload.phase,incidentKey,queuedAt:Date.now()});
+            existingIncidents.add(incidentKey);
+            persist(path.join(state,'telemetry-baseline.json'),{current,previous,anchor,transitions,seenHolds,
+                activityEvents,incidents,queuedIncidentKeys:Array.from(existingIncidents).slice(-256)});
+            await drain(settings.endpoint);
+            return;
+        }
         const file = path.join(outbox,payload.reportId+'.json');
         const eventIds = reportEvents.map(event => event.id);
         const marker = {boot,phase:payload.phase,fingerprint,uptimeSec};
@@ -396,4 +541,5 @@ if (require.main === module && process.argv[2] === '--upload') {
     });
 }
 
-module.exports = {changes,collect,reasonCode,vehicleSuffix,registryTransitions,slotEvents,captureOutcome};
+module.exports = {changes,collect,reasonCode,vehicleSuffix,registryTransitions,slotEvents,captureOutcome,
+    updateIncidents,refusalEvidence,bootEvidence};

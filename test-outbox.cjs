@@ -76,6 +76,30 @@ const load = () => {
     rejectReport = false;
     await diagnostics.collect(snapshot('free'));
     assert.strictEqual(received[3].reportId,boot+'-initial');
+    uptime += 700;
+    const registered = {registry:new Map([['weather',12203]]),
+        slots:[{uid:12203,state:'registered',homePresent:true,quotaPresent:true}]};
+    await diagnostics.collect(registered);
+    assert.strictEqual(received[4].phase,'follow-up');
+    online = false;
+    uptime += 60;
+    await assert.rejects(diagnostics.collect(snapshot('held')),/delivery failed/);
+    assert.strictEqual(fs.readdirSync(outbox).length,1);
+    boot = '00000000-0000-4000-8000-000000000005';
+    uptime = 10;
+    online = true;
+    diagnostics = load();
+    await diagnostics.collect(registered);
+    assert.strictEqual(received[5].phase,'incident');
+    assert.strictEqual(received[5].incident.newUid,null);
+    await diagnostics.collect(registered);
+    uptime = 710;
+    await diagnostics.collect(registered);
+    await diagnostics.collect(registered);
+    const resolved = received.find(report => report.incident && report.incident.revision === 2);
+    assert(resolved);
+    assert.strictEqual(resolved.incident.id,received[5].incident.id);
+    assert.strictEqual(resolved.incident.newUid,12203);
     console.log('Outbox survived failure and module restart; initial and follow-up were delivered once');
 })().catch(error => {
     console.error(error);

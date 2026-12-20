@@ -1,7 +1,7 @@
 {
   "id": "sysmon-mainapp-capture",
   "kind": "tool",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "title": "System Monitor MainApp Capture",
   "description": "Local bounded MainApp startup diagnostic pilot.",
   "optional": true,

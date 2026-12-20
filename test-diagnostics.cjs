@@ -33,3 +33,34 @@ assert.strictEqual(captureOutcome({state:'finished',bytes:30,oa01Messages:1}),'o
 assert.strictEqual(captureOutcome({state:'finished',retainedBytes:20}),'startup-error-matched');
 assert.strictEqual(captureOutcome({state:'finished',interrupted:true}),'interrupted');
 console.log('Inventory recovery, registry transitions, UID reuse and capture outcomes passed');
+
+const {updateIncidents,refusalEvidence,bootEvidence} = require('./diagnostics');
+const t = Date.parse('2026-12-20T03:00:00.000Z');
+const timeline = [
+    {bootId:'new',utc:new Date(t).toISOString(),event:'deploy-context',inflight:{id:'weather',privatePath:'/private'}},
+    {bootId:'new',utc:new Date(t).toISOString(),event:'registry-change',app:'weather',after:null,raw:'sensitive'},
+    {bootId:'other',utc:new Date(t).toISOString(),event:'registry-change',app:'weather',after:null}
+];
+const context = app => bootEvidence(timeline,'new',t-10,t+10,app);
+assert.deepStrictEqual(context('weather'),[
+    {kind:'deploy-transaction',phase:'in-flight',at:new Date(t).toISOString()},
+    {kind:'registry-observation',phase:'absent',at:new Date(t).toISOString()}
+]);
+const heldSlot = {state:'held',home:true,quota:true};
+const missingSample = {boot:'new',uptimeSec:98,registered:{}};
+const original = updateIncidents([],before,missingSample,{12203:heldSlot},context);
+assert.strictEqual(original.length,1);
+assert.strictEqual(original[0].newUid,null);
+for (const uid of [12203,12205]) {
+    const restored = updateIncidents(JSON.parse(JSON.stringify(original)),missingSample,
+        {boot:'next',uptimeSec:43,registered:{weather:uid}},{12203:heldSlot},()=>[]);
+    assert.strictEqual(restored[0].id,original[0].id);
+    assert.strictEqual(restored[0].revision,2);
+    assert.strictEqual(restored[0].newUid,uid);
+    assert.strictEqual(restored[0].originBoot,'new');
+    assert.strictEqual(restored[0].resolvedBoot,'next');
+}
+assert.deepStrictEqual(refusalEvidence({ownerUid:12209,ownerGid:12210,type:'file',
+    registryApps:['weather'],path:'/private',references:[{pid:8}]}),
+    {ownerUid:12209,ownerGid:12210,fileType:'file',ownerRegistered:true});
+console.log('Persistent incident identity, deployment context and refusal redaction passed');
