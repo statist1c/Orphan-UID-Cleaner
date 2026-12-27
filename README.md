@@ -30,6 +30,10 @@ With Cleaner 0.4.14 and System Monitor 1.1.18 with Maintenance Tool 0.4.5, you c
 
 ## Between-boot diagnostics and reporting
 
+When a compatible private startup sampler is already installed, reports can include an optional `startupPressure` summary. It gives the sampling window in milliseconds of boot uptime, observed registry removals, descriptor counts before and at the first detected removal, the descriptor limit, and thread and memory statistics. Incident reports use the boot where the incident began. A missing summary means the readings were unavailable or omitted for size. Zero removals only covers the sampled interval. The summary excludes raw samples, process IDs, file paths and trace lines. The Cleaner does not install or start the sampler.
+
+`lossSamples` counts intervals with at least one removal. `suffixLossSamples` counts those where the removed names exactly matched the end of the preceding sorted registry. This comparison cannot determine deletion order or identify which process removed a file.
+
 The running service compares the current inventory with the last distinct boot it observed. `/var/opt/orphan-uid-cleaner/recovery/diagnostic-export.json` contains newly held UIDs, the last and current registered UID where known, the boot IDs, the last App Privacy edit record, and redacted refusal categories. A first observation establishes the baseline. A newly held UID is a diagnostic hint and can also reflect an install in progress. The App Privacy fields describe its last record and do not verify the current bundle bytes. Exact refusal reasons and incomplete ownership checks remain in the private recovery logs.
 
 If you use the Cleaner without System Monitor, you can turn reporting off by creating `/var/opt/orphan-uid-cleaner/reporting.json`, owned by root with mode `0600`, with the following contents. You can also specify your own trusted HTTPS receiver.
@@ -66,7 +70,9 @@ The Store package contains JavaScript, systemd units and the OAP controller orde
 node deploy/hu artifact /path/to/Orphan-UID-Cleaner --out /path/to/output
 ```
 
-In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source to get **Orphan UID Cleaner 0.4.20** and the optional **System Monitor MainApp Capture 0.1.4**. After installing or updating the Cleaner, use the Store’s restart prompt while parked. For USB installation, place the packages and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+In MGU Store, open **Sources → Add source** and enter `statist1c/Orphan-UID-Cleaner`. Refresh the source to get **Orphan UID Cleaner 0.4.21** and the optional **System Monitor MainApp Capture 0.1.4**. After installing or updating the Cleaner, use the Store’s restart prompt while parked. For USB installation, place the packages and matching catalog in the same folder. The background service audits during normal operation. Cleanup runs on a controller startup ordered after the cleanup service, such as a full MGU reboot. A sleep/wake that leaves the controller running only provides audit results.
+
+Cleaner 0.4.21 adds the [optional startup summary](#between-boot-diagnostics-and-reporting). Incident reports can identify quota-only slots and list up to eight app IDs currently registered to a former UID. The reporter also checks the BMW build label when available. This update changes diagnostics only. The new reporting path has been tested offline and awaits cold-start validation in a vehicle.
 
 Cleaner 0.4.19 and Maintenance Tool 0.4.6 verify newly queued homes across reboot using the mount, inode, timestamps, owner, mode and package fingerprint. A changed filesystem device number alone is accepted only across boots when that evidence still matches. Requests created with older Maintenance Tool versions retain their original checks.
 

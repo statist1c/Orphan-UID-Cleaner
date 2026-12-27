@@ -35,6 +35,7 @@ assert.strictEqual(captureOutcome({state:'finished',interrupted:true}),'interrup
 console.log('Inventory recovery, registry transitions, UID reuse and capture outcomes passed');
 
 const {updateIncidents,refusalEvidence,bootEvidence} = require('./diagnostics');
+const {slotEvidence} = require('./diagnostics');
 const t = Date.parse('2026-12-20T03:00:00.000Z');
 const timeline = [
     {bootId:'new',utc:new Date(t).toISOString(),event:'deploy-context',inflight:{id:'weather',privatePath:'/private'}},
@@ -63,4 +64,13 @@ for (const uid of [12203,12205]) {
 assert.deepStrictEqual(refusalEvidence({ownerUid:12209,ownerGid:12210,type:'file',
     registryApps:['weather'],path:'/private',references:[{pid:8}]}),
     {ownerUid:12209,ownerGid:12210,fileType:'file',ownerRegistered:true});
+assert.deepStrictEqual(slotEvidence({state:'held',homePresent:false,quotaPresent:true},[]),
+    {state:'held',home:false,quota:true,registeredApps:[],classification:'quota-only'});
+const reused = updateIncidents(JSON.parse(JSON.stringify(original)),missingSample,
+    {boot:'next',uptimeSec:43,registered:{other:12203}},
+    {12203:slotEvidence({state:'registered',homePresent:true,quotaPresent:true},['other'])},()=>[]);
+assert.strictEqual(reused[0].newUid,null);
+const directMove = updateIncidents([],before,{boot:'next',uptimeSec:43,registered:{weather:12205}},
+    {12203:slotEvidence({state:'registered',homePresent:true,quotaPresent:true},['other'])},()=>[]);
+assert.deepStrictEqual(directMove[0].resolvedOldSlot.registeredApps,['other']);
 console.log('Persistent incident identity, deployment context and refusal redaction passed');

@@ -77,6 +77,71 @@ function registryTransitions(previous, current, tracked, uptimeSec, boot) {
     return next;
 }
 
+// Optional private sampler. Only aggregate values may cross the reporting boundary.
+function pressureSummary(data,boot) {
+    const layout = 'ms,fds,threads,rssKiB,availableKiB,registry,lost,suffix';
+    const count = (n,max) => Number.isSafeInteger(n) && n >= 0 && n <= max;
+    if (!data || data.v !== 1 || data.boot !== boot ||
+        !['sampling','complete','interrupted'].includes(data.state) ||
+        !Array.isArray(data.columns) || data.columns.length !== 8 ||
+        !data.columns.every(s => typeof s === 'string') || data.columns.join(',') !== layout ||
+        !Array.isArray(data.rows) || !data.rows.length || data.rows.length > 120 ||
+        !(data.limit === null || count(data.limit,2147483647))) return null;
+    let last = -1, peakFds = 0, peakThreads = null, peakRssKiB = null, minAvailableKiB = null;
+    let lossSamples = 0, suffixLossSamples = 0;
+    let losses = 0, firstLossMs = null, lastLossMs = null, fdsBeforeLoss = null, fdsAtLoss = null, peakFdsBeforeLoss = null, previous;
+    for (const row of data.rows) {
+        if (!Array.isArray(row) || row.length !== 8) return null;
+        const [ms,fds,threads,rss,available,registered,lost] = row;
+        if (!count(ms,2147483647) || ms < last || !count(fds,2147483647) ||
+            ![threads,rss,available].every(n => n === null || count(n,2147483647)) ||
+            !count(registered,65535) || !count(lost,65535) ||
+            (lost ? typeof row[7] !== 'boolean' : row[7] !== null) ||
+            (previous ? lost > previous[5] : lost !== 0)) return null;
+        if (lost) {
+            lossSamples++;
+            if (row[7]) suffixLossSamples++;
+            if (!losses) {
+                firstLossMs = ms;
+                fdsBeforeLoss = previous[1];
+                peakFdsBeforeLoss = peakFds;
+                fdsAtLoss = fds;
+            }
+            lastLossMs = ms;
+            losses += lost;
+        }
+        peakFds = Math.max(peakFds,fds);
+        if (threads !== null) peakThreads = Math.max(peakThreads || 0,threads);
+        if (rss !== null) peakRssKiB = Math.max(peakRssKiB || 0,rss);
+        if (available !== null && (minAvailableKiB === null || available < minAvailableKiB)) minAvailableKiB = available;
+        last = ms;
+        previous = row;
+    }
+    if (losses !== data.lost || peakFds !== data.peak) return null;
+    return {boot,state:data.state,samples:data.rows.length,startMs:data.rows[0][0],endMs:last,
+        fdLimit:data.limit,peakFds,peakThreads,peakRssKiB,minAvailableKiB,
+        losses,lossSamples,suffixLossSamples,firstLossMs,lastLossMs,fdsBeforeLoss,fdsAtLoss,peakFdsBeforeLoss};
+}
+
+function startupPressure(boot) {
+    if (typeof boot !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(boot)) return null;
+    const dir = '/var/opt/mgu-registry-path-trace-20261208';
+    try {
+        const st = fs.lstatSync(dir);
+        if (!st.isDirectory() || st.uid !== 0 || (st.mode & 0o077)) return null;
+    } catch (ignored) { return null; }
+    for (const name of ['pressure-boot-'+boot+'.json','pressure-last-drop.json']) {
+        try {
+            const file = path.join(dir,name);
+            const st = fs.lstatSync(file);
+            if (!st.isFile() || st.uid !== 0 || (st.mode & 0o077) || st.size > 32768) continue;
+            const summary = pressureSummary(read(file),boot);
+            if (summary) return summary;
+        } catch (ignored) { /* Missing or incomplete samples must never interrupt reporting. */ }
+    }
+    return null;
+}
+
 function captureStatus(boot) {
     try {
         const capture = read('/var/opt/sysmon-mainapp-capture/current/status.json');
@@ -176,10 +241,19 @@ function updateIncidents(saved, previous, current, coverage, timeline, originCap
             incidents.push({id,revision:1,app,oldUid:prior,newUid:next,originBoot:current.boot,
                 firstObservedUptimeSec:current.uptimeSec,oldSlot:coverage[prior],context:timeline(app),originCapture,
                 resolvedBoot:next === null ? null : current.boot,
-                resolvedUptimeSec:next === null ? null : current.uptimeSec});
+                resolvedUptimeSec:next === null ? null : current.uptimeSec,
+                resolvedOldSlot:next === null ? null : coverage[prior]});
         }
     }
     return incidents.slice(-128);
+}
+
+function slotEvidence(slot, registeredApps) {
+    const home = typeof slot.homePresent === 'boolean' ? slot.homePresent : null;
+    const quota = typeof slot.quotaPresent === 'boolean' ? slot.quotaPresent : null;
+    const evidence = {state:slot.state,home,quota,registeredApps};
+    if (slot.state === 'held' && home === false && quota === true) evidence.classification = 'quota-only';
+    return evidence;
 }
 
 function refusalEvidence(row) {
@@ -225,6 +299,11 @@ function privacy() {
 }
 
 function firmwareBuild() {
+    try {
+        const label = fs.readFileSync('/etc/os-release-id-dlt','utf8').split('\n')[0].trim();
+        const match = /^BMW MGU (P[0-9][a-zA-Z0-9._-]{1,79})(?:\s|$)/.exec(label);
+        if (match) return match[1];
+    } catch (error) { /* Fall back to the standard build identifier. */ }
     try {
         const release = fs.readFileSync('/etc/os-release','utf8');
         const match = /^BUILD_ID="?([a-zA-Z0-9._-]{1,80})"?$/m.exec(release);
@@ -317,7 +396,13 @@ async function drain(endpoint) {
             const worker = execFile(process.execPath,[__filename,'--upload',endpoint],
                 {uid,gid:uid,env:{},timeout:12000}, error => error ? reject(error) : resolve());
             worker.stdin.on('error', () => {});
-            worker.stdin.end(JSON.stringify(job.payload));
+            let body = JSON.stringify(job.payload);
+            if (job.payload.startupPressure && Buffer.byteLength(body) > 32768) {
+                const compact = Object.assign({},job.payload);
+                delete compact.startupPressure;
+                body = JSON.stringify(compact);
+            }
+            worker.stdin.end(body);
         });
         const markerFile = path.join(state,'telemetry-sent.json');
         const marker = read(markerFile) || {boot:job.boot,phase:job.phase,fingerprint:job.fingerprint,uptimeSec:job.uptimeSec};
@@ -361,14 +446,19 @@ async function collect(snapshot) {
         counts:{free:0,held:0,registered:0},states:Object.create(null)};
     const appName = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(value);
     snapshot.registry.forEach((uid,id) => { if (appName(id)) current.registered[id]=uid; });
-    const coverage = Object.create(null);
+    const coverage = Object.create(null), registeredByUid = new Map();
+    Object.keys(current.registered).sort().forEach(app => {
+        const uid = current.registered[app];
+        const apps = registeredByUid.get(uid) || [];
+        if (apps.length < 8) apps.push(app);
+        registeredByUid.set(uid,apps);
+    });
     snapshot.slots.forEach(slot => {
         if (!Object.prototype.hasOwnProperty.call(current.counts,slot.state) || current.states[slot.uid])
             throw new Error('Invalid or duplicate inventory slot');
         current.counts[slot.state]++;
         current.states[slot.uid] = slot.state;
-        coverage[slot.uid] = {state:slot.state,home:typeof slot.homePresent === 'boolean' ? slot.homePresent : null,
-            quota:typeof slot.quotaPresent === 'boolean' ? slot.quotaPresent : null};
+        coverage[slot.uid] = slotEvidence(slot,registeredByUid.get(slot.uid) || []);
         if (slot.state !== 'held') return;
         current.held.push(slot.uid);
         if (appName(slot.name)) current.homes[slot.uid]=slot.name;
@@ -458,7 +548,9 @@ async function collect(snapshot) {
         ? uptimeSec - previousSent.uptimeSec : 600;
     const settling = previousSent && afterInitial < 600 &&
         (unresolved || afterInitial < 60 || (capture && capture.state !== 'finished'));
-    const fingerprint = JSON.stringify([registry,newlyHeld,refusals,current.counts,seenHolds,cleanup,capture,activityEvents,bootEvents.length]);
+    const pressure = startupPressure(boot);
+    const fingerprint = JSON.stringify([registry,newlyHeld,refusals,current.counts,seenHolds,cleanup,capture,activityEvents,bootEvents.length]
+        .concat(pressure ? [pressure] : []));
     const payload = {schema:2,boot,previousBoot:previous ? previous.boot : null,
         phase:previousSent ? 'follow-up' : 'initial', observedAtUptimeSec:uptimeSec,
         baseline:anchor ? !anchor.counts ? 'legacy' : anchor.boot === boot ? 'same-boot' : 'complete' : 'missing',
@@ -482,6 +574,7 @@ async function collect(snapshot) {
             netFree:anchor && anchor.counts ? current.counts.free-anchor.counts.free : null},
         appPrivacyLastRecorded:privacy(),newlyHeld:newlyHeld && newlyHeld.slice(0,50),
         newlyHeldCount:newlyHeld === null ? null : newlyHeld.length,refusals:refusals.slice(0,25)};
+    if (pressure) payload.startupPressure = pressure;
     let metadata;
     try { metadata = fs.lstatSync(config); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -511,7 +604,12 @@ async function collect(snapshot) {
             payload.phase = 'incident';
             payload.summary = null;
             payload.reportId = boot+'-incident-'+incidentKey;
-            payload.incident = incident;
+            payload.incident = Object.assign({},incident,{currentOldSlot:coverage[incident.oldUid] || null});
+            if (incident.originBoot !== boot) {
+                delete payload.startupPressure;
+                const origin = startupPressure(incident.originBoot);
+                if (origin) payload.startupPressure = origin;
+            }
             payload.registry = [];
             payload.slotEvents = [];
             payload.newlyHeld = null;
@@ -542,4 +640,4 @@ if (require.main === module && process.argv[2] === '--upload') {
 }
 
 module.exports = {changes,collect,reasonCode,vehicleSuffix,registryTransitions,slotEvents,captureOutcome,
-    updateIncidents,refusalEvidence,bootEvidence};
+    updateIncidents,refusalEvidence,bootEvidence,slotEvidence,pressureSummary,startupPressure};

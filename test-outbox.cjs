@@ -10,6 +10,13 @@ const root = '/var/opt/orphan-uid-cleaner';
 const outbox = path.join(root,'recovery','telemetry-outbox');
 const boot1 = '00000000-0000-4000-8000-000000000001';
 const boot2 = '00000000-0000-4000-8000-000000000002';
+const boot4 = '00000000-0000-4000-8000-000000000004';
+const boot5 = '00000000-0000-4000-8000-000000000005';
+const trace = '/var/opt/mgu-registry-path-trace-20261208';
+const pressure = (id,lost) => JSON.stringify({v:1,boot:id,state:'complete',limit:4096,peak:230,lost,
+    columns:['ms','fds','threads','rssKiB','availableKiB','registry','lost','suffix'],
+    rows:[[16000,106,22,100000,1200000,47,0,null],[16500,230,25,120000,1100000,47-lost,lost,lost ? true : null]],
+    unlinks:[[16,234,'private']],pid:234});
 let boot = boot1, uptime = 10, online = false, rejectReport = false;
 const received = [];
 
@@ -54,6 +61,7 @@ const load = () => {
     diagnostics = load();
     await diagnostics.collect(snapshot('held'));
     assert.strictEqual(received[0].reportId,boot1+'-initial');
+    assert(!('startupPressure' in received[0]));
     assert.strictEqual(received[0].slotEvents[0].kind,'free-origin-unknown');
     await diagnostics.collect(snapshot('held'));
     assert.strictEqual(received[1].reportId,boot2+'-initial');
@@ -72,7 +80,9 @@ const load = () => {
     await diagnostics.collect(snapshot('held'));
     assert.deepStrictEqual(fs.readdirSync(outbox),[]);
     assert.deepStrictEqual(fs.readdirSync(path.join(root,'recovery','telemetry-rejected')),[boot+'-initial.json']);
-    boot = '00000000-0000-4000-8000-000000000004';
+    boot = boot4;
+    fs.mkdirSync(trace,{mode:0o700});
+    fs.writeFileSync(path.join(trace,'pressure-last-drop.json'),pressure(boot4,6),{mode:0o600});
     rejectReport = false;
     await diagnostics.collect(snapshot('free'));
     assert.strictEqual(received[3].reportId,boot+'-initial');
@@ -85,13 +95,16 @@ const load = () => {
     uptime += 60;
     await assert.rejects(diagnostics.collect(snapshot('held')),/delivery failed/);
     assert.strictEqual(fs.readdirSync(outbox).length,1);
-    boot = '00000000-0000-4000-8000-000000000005';
+    const queued = JSON.parse(read.call(fs,path.join(outbox,fs.readdirSync(outbox)[0]),'utf8'));
+    boot = boot5;
+    fs.writeFileSync(path.join(trace,'pressure-boot-'+boot5+'.json'),pressure(boot5,0),{mode:0o600});
     uptime = 10;
     online = true;
     diagnostics = load();
     await diagnostics.collect(registered);
     assert.strictEqual(received[5].phase,'incident');
     assert.strictEqual(received[5].incident.newUid,null);
+    assert.strictEqual(received[5].startupPressure.boot,boot4);
     await diagnostics.collect(registered);
     uptime = 710;
     await diagnostics.collect(registered);
@@ -100,6 +113,31 @@ const load = () => {
     assert(resolved);
     assert.strictEqual(resolved.incident.id,received[5].incident.id);
     assert.strictEqual(resolved.incident.newUid,12203);
+    assert.strictEqual(resolved.boot,boot5);
+    assert.strictEqual(resolved.startupPressure.boot,boot4);
+    assert.strictEqual(resolved.startupPressure.losses,6);
+    assert(!JSON.stringify(resolved.startupPressure).includes('private'));
+    const current = received.find(report => report.boot === boot5 && report.phase === 'initial');
+    assert.strictEqual(current.startupPressure.boot,boot5);
+    assert.strictEqual(current.startupPressure.losses,0);
+    assert.strictEqual(current.startupPressure.firstLossMs,null);
+    const pinned = path.join(trace,'pressure-last-drop.json');
+    fs.chmodSync(pinned,0o644);
+    assert.strictEqual(diagnostics.startupPressure(boot4),null);
+    fs.chmodSync(pinned,0o600);
+    fs.writeFileSync(pinned,pressure(boot4,6)+' '.repeat(32768));
+    assert.strictEqual(diagnostics.startupPressure(boot4),null);
+    fs.writeFileSync(pinned,'{');
+    assert.strictEqual(diagnostics.startupPressure(boot4),null);
+    fs.writeFileSync(pinned,pressure(boot5,6));
+    assert.strictEqual(diagnostics.startupPressure(boot4),null);
+    const large = Object.assign({},queued.payload,{padding:''});
+    delete large.startupPressure;
+    large.padding = 'x'.repeat(32768-Buffer.byteLength(JSON.stringify(large)));
+    queued.payload.padding = large.padding;
+    fs.writeFileSync(path.join(outbox,'large.json'),JSON.stringify(queued));
+    await diagnostics.collect(registered);
+    assert.deepStrictEqual(received[received.length-1],large);
     console.log('Outbox survived failure and module restart; initial and follow-up were delivered once');
 })().catch(error => {
     console.error(error);
